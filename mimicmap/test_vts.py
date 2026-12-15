@@ -1,4 +1,5 @@
 import asyncio
+import json
 
 from mimicmap.vts import DEFAULT_PARAMETER_IDS, VTSClient
 
@@ -39,3 +40,54 @@ assert message_type == "InjectParameterDataRequest"
 assert {item["id"] for item in payload["parameterValues"]} == {
     "mouthSmileLeft", "VoiceVolume",
 }
+
+
+class ConcurrentWebSocket:
+    def __init__(self):
+        self.sent = []
+        self.responses = asyncio.Queue()
+
+    async def send(self, raw_message):
+        message = json.loads(raw_message)
+        self.sent.append(message)
+        asyncio.get_running_loop().call_soon(
+            self.responses.put_nowait,
+            json.dumps({
+                "apiName": "VTubeStudioPublicAPI",
+                "apiVersion": "1.0",
+                "requestID": message["requestID"],
+                "messageType": "InputParameterListResponse",
+                "data": {
+                    "defaultParameters": [{
+                        "name": message["requestID"],
+                        "value": 1.0,
+                    }],
+                    "customParameters": [],
+                },
+            }),
+        )
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        return await self.responses.get()
+
+    async def close(self):
+        pass
+
+
+def test_concurrent_calls_match_request_ids():
+    async def run():
+        client = VTSClient()
+        client.ws = ConcurrentWebSocket()
+        client._receiver_task = asyncio.create_task(client._receive())
+        first, second = await asyncio.gather(
+            client.get_input_params(),
+            client.get_input_params(),
+        )
+        assert first == {"r1": 1.0}
+        assert second == {"r2": 1.0}
+        await client.close()
+
+    asyncio.run(run())

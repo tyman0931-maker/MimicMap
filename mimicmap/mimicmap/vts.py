@@ -20,15 +20,42 @@ class VTSClient:
         self.url, self.plugin, self.developer = url, plugin, developer
         self.ws = None
         self._n = 0
+        self._pending = {}
+        self._receiver_task = None
+
+    async def _receive(self):
+        try:
+            async for raw_response in self.ws:
+                response = json.loads(raw_response)
+                request_id = response.get("requestID")
+                future = self._pending.pop(request_id, None)
+                if future is None or future.done():
+                    continue
+                future.set_result(response)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            for future in self._pending.values():
+                if not future.done():
+                    future.set_exception(exc)
+            self._pending.clear()
 
     async def _call(self, msg_type, data=None):
         ws = self.ws
         if ws is None:
             raise RuntimeError("VTube Studio connection is not established")
         self._n += 1
-        msg = {**API, "requestID": f"r{self._n}", "messageType": msg_type, "data": data or {}}
+        request_id = f"r{self._n}"
+        future = asyncio.get_running_loop().create_future()
+        self._pending[request_id] = future
+        msg = {
+            **API,
+            "requestID": request_id,
+            "messageType": msg_type,
+            "data": data or {},
+        }
         await ws.send(json.dumps(msg))
-        resp = json.loads(await ws.recv())
+        resp = await future
         if resp.get("messageType") == "APIError":
             raise RuntimeError(resp["data"].get("message", "VTS API error"))
         return resp["data"]
@@ -37,6 +64,7 @@ class VTSClient:
         for attempt in range(retries):
             try:
                 self.ws = await websockets.connect(self.url)
+                self._receiver_task = asyncio.create_task(self._receive())
                 break
             except OSError as exc:
                 if attempt == retries - 1:
@@ -60,6 +88,10 @@ class VTSClient:
     async def close(self):
         if self.ws is not None:
             ws, self.ws = self.ws, None
+            if self._receiver_task is not None:
+                self._receiver_task.cancel()
+                await asyncio.gather(self._receiver_task, return_exceptions=True)
+                self._receiver_task = None
             await ws.close()
 
     async def _auth(self, token):
