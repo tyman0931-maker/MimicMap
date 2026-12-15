@@ -116,6 +116,8 @@ class Launcher:
         self.parameter_test_ranges = {}
         self.parameter_test_defaults = {}
         self.parameter_test_rows_frame = None
+        self.parameter_test_overrides = {}
+        self.parameter_test_reset_values = {}
         self.custom_parameter_window = None
         self.custom_parameter_rows = []
         self.parameter_id_refresh_thread = None
@@ -856,14 +858,6 @@ class Launcher:
                 parent=self.root,
             )
             return
-        if self.worker is not None:
-            messagebox.showwarning(
-                "Проверка параметров",
-                "Сначала останови трекинг, затем проверяй параметры ползунками.",
-                parent=self.root,
-            )
-            return
-
         window = tk.Toplevel(self.root)
         self.parameter_test_window = window
         window.title("Проверка параметров Live2D")
@@ -921,8 +915,12 @@ class Launcher:
             return
         self.parameter_test_queue = queue.Queue()
         self.parameter_test_stop_event.clear()
+        if self.worker is None:
+            target = self.run_parameter_test
+        else:
+            target = self.load_parameter_test_parameters
         self.parameter_test_worker = threading.Thread(
-            target=self.run_parameter_test,
+            target=target,
             args=(vts_port,),
             daemon=True,
         )
@@ -933,14 +931,25 @@ class Launcher:
         level = max(lo, min(hi, float(value)))
         with self.parameter_test_values_lock:
             self.parameter_test_values[name] = level
+            self.parameter_test_overrides[name] = level
         self.parameter_test_labels[name].set(f"{level:.3f}")
-        self.parameter_test_queue.put((name, level))
+        if self.worker is None:
+            self.parameter_test_queue.put((name, level))
 
     def reset_parameter_test_values(self):
         for name, variable in self.parameter_test_vars.items():
             default = self.parameter_test_defaults.get(name, 0.0)
             variable.set(default)
-            self.update_parameter_test_value(name, default)
+            with self.parameter_test_values_lock:
+                self.parameter_test_values[name] = default
+                self.parameter_test_overrides.pop(name, None)
+                self.parameter_test_reset_values[name] = default
+            self.parameter_test_labels[name].set(f"{default:.3f}")
+        if self.worker is None:
+            self.parameter_test_queue.put((
+                "__reset_all__",
+                dict(self.parameter_test_defaults),
+            ))
 
     def _parameter_test_range(self, name):
         return self.parameter_test_ranges.get(name, (0.0, 1.0))
@@ -992,6 +1001,36 @@ class Launcher:
             f"Готово: загружено {len(parameters)} параметров рига."
         )
 
+    def load_parameter_test_parameters(self, vts_port):
+        async def load():
+            vts = VTSClient(f"ws://127.0.0.1:{vts_port}")
+            try:
+                await vts.connect(retries=3, retry_delay=0.5)
+                parameters = await vts.get_live2d_parameters()
+                if not parameters:
+                    raise RuntimeError(
+                        "Текущий Live2D-риг не вернул параметры."
+                    )
+                self._schedule_parameter_test_ui(
+                    lambda values=dict(parameters): self.build_parameter_test_rows(
+                        values
+                    )
+                )
+            except (ConnectionError, OSError, RuntimeError, ValueError) as exc:
+                self._schedule_parameter_test_ui(
+                    lambda message=str(exc): self._set_parameter_test_status(
+                        f"Ошибка проверки: {message}"
+                    )
+                )
+            finally:
+                await vts.close()
+                self._schedule_parameter_test_ui(
+                    lambda thread=threading.current_thread():
+                        self._finish_parameter_test_worker(thread)
+                )
+
+        asyncio.run(load())
+
     def run_parameter_test(self, vts_port):
         async def test():
             vts = VTSClient(f"ws://127.0.0.1:{vts_port}")
@@ -1016,6 +1055,12 @@ class Launcher:
                             name, value = self.parameter_test_queue.get_nowait()
                         except queue.Empty:
                             break
+                        if name == "__reset_all__":
+                            with self.parameter_test_values_lock:
+                                self.parameter_test_values = dict(value)
+                            await vts.inject(value, face_found=True)
+                            changed = False
+                            continue
                         with self.parameter_test_values_lock:
                             self.parameter_test_values[name] = value
                         changed = True
@@ -1047,6 +1092,15 @@ class Launcher:
 
         asyncio.run(test())
 
+    def apply_parameter_test_overrides(self, outputs):
+        with self.parameter_test_values_lock:
+            overrides = dict(self.parameter_test_overrides)
+            reset_values = dict(self.parameter_test_reset_values)
+            self.parameter_test_reset_values.clear()
+        outputs.update(overrides)
+        outputs.update(reset_values)
+        return outputs
+
     def _schedule_parameter_test_ui(self, callback):
         self.ui_callbacks.put(callback)
 
@@ -1063,6 +1117,9 @@ class Launcher:
 
     def close_parameter_test(self):
         self.parameter_test_stop_event.set()
+        with self.parameter_test_values_lock:
+            self.parameter_test_reset_values.update(self.parameter_test_defaults)
+            self.parameter_test_overrides.clear()
         worker = self.parameter_test_worker
         if worker is not None and worker.is_alive():
             worker.join(timeout=2)
@@ -1076,6 +1133,8 @@ class Launcher:
         self.parameter_test_ranges.clear()
         self.parameter_test_defaults.clear()
         self.parameter_test_rows_frame = None
+        with self.parameter_test_values_lock:
+            self.parameter_test_overrides.clear()
 
     def store_parameter_values(self, values):
         with self.parameter_values_lock:
@@ -1267,6 +1326,7 @@ class Launcher:
                             compute_custom_outputs(values, custom_parameters)
                         )
                         outputs.update(voice_outputs)
+                        outputs = self.apply_parameter_test_overrides(outputs)
                         await vts.inject(outputs, face_found=True)
                         self.store_parameter_values(outputs)
                         self.push_preview(values, outputs)
@@ -1284,6 +1344,9 @@ class Launcher:
                     final_voice.update({
                         item["id"]: 0.0 for item in self.custom_parameters
                     })
+                with self.parameter_test_values_lock:
+                    final_voice.update(dict(self.parameter_test_reset_values))
+                    self.parameter_test_reset_values.clear()
                 await vts.inject(final_voice, face_found=False)
                 self.store_parameter_values(final_voice)
             finally:
@@ -1431,8 +1494,8 @@ class Launcher:
 
     def close(self):
         self.persist_settings()
-        self.stop()
         self.close_parameter_test()
+        self.stop()
         self.root.destroy()
 
     def run(self):
