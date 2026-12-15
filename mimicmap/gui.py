@@ -113,6 +113,9 @@ class Launcher:
         self.parameter_test_queue = queue.Queue()
         self.parameter_test_stop_event = threading.Event()
         self.parameter_test_worker = None
+        self.parameter_test_ranges = {}
+        self.parameter_test_defaults = {}
+        self.parameter_test_rows_frame = None
         self.custom_parameter_window = None
         self.custom_parameter_rows = []
         self.parameter_id_refresh_thread = None
@@ -873,8 +876,8 @@ class Launcher:
         ttk.Label(
             container,
             text=(
-                "Ползунки отправляют значения напрямую в VTube Studio. "
-                "При закрытии окна параметры будут сброшены в ноль."
+                "Ползунки изменяют параметры загруженного Live2D-рига напрямую. "
+                "При закрытии окна значения вернутся к штатным."
             ),
             wraplength=640,
         ).pack(anchor="w", pady=(0, 8))
@@ -898,36 +901,7 @@ class Launcher:
         canvas.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
         rows.columnconfigure(1, weight=1)
-
-        parameter_ranges = dict(self.profile_parameter_ranges)
-        for item in self.custom_parameters:
-            parameter_ranges[item["id"]] = (0.0, 1.0)
-
-        with self.parameter_test_values_lock:
-            self.parameter_test_values = {
-                name: 0.0 for name in self.output_parameter_ids
-            }
-        for row, name in enumerate(self.output_parameter_ids):
-            lo, hi = parameter_ranges.get(name, (0.0, 1.0))
-            ttk.Label(rows, text=name).grid(
-                row=row, column=0, sticky="w", padx=(0, 8), pady=3
-            )
-            value = tk.DoubleVar(value=0.0)
-            self.parameter_test_vars[name] = value
-            ttk.Scale(
-                rows,
-                from_=lo,
-                to=hi,
-                variable=value,
-                command=lambda level, parameter=name: (
-                    self.update_parameter_test_value(parameter, level)
-                ),
-            ).grid(row=row, column=1, sticky="ew", pady=3)
-            label = tk.StringVar(value="0.000")
-            self.parameter_test_labels[name] = label
-            ttk.Label(rows, textvariable=label, width=9).grid(
-                row=row, column=2, sticky="e", padx=(8, 0), pady=3
-            )
+        self.parameter_test_rows_frame = rows
 
         self.parameter_test_status = ttk.Label(
             container,
@@ -964,11 +938,59 @@ class Launcher:
 
     def reset_parameter_test_values(self):
         for name, variable in self.parameter_test_vars.items():
-            variable.set(0.0)
-            self.update_parameter_test_value(name, 0.0)
+            default = self.parameter_test_defaults.get(name, 0.0)
+            variable.set(default)
+            self.update_parameter_test_value(name, default)
 
     def _parameter_test_range(self, name):
-        return self.profile_parameter_ranges.get(name, (0.0, 1.0))
+        return self.parameter_test_ranges.get(name, (0.0, 1.0))
+
+    def build_parameter_test_rows(self, parameters):
+        rows = self.parameter_test_rows_frame
+        if rows is None or self.parameter_test_window is None:
+            return
+        for widget in rows.winfo_children():
+            widget.destroy()
+        self.parameter_test_vars.clear()
+        self.parameter_test_labels.clear()
+        self.parameter_test_ranges = {
+            name: (details["min"], details["max"])
+            for name, details in parameters.items()
+        }
+        self.parameter_test_defaults = {
+            name: details["default"]
+            for name, details in parameters.items()
+        }
+        with self.parameter_test_values_lock:
+            self.parameter_test_values = {
+                name: details["value"]
+                for name, details in parameters.items()
+            }
+        for row, (name, details) in enumerate(parameters.items()):
+            lo, hi = self.parameter_test_ranges[name]
+            value = details["value"]
+            ttk.Label(rows, text=name).grid(
+                row=row, column=0, sticky="w", padx=(0, 8), pady=3
+            )
+            variable = tk.DoubleVar(value=value)
+            self.parameter_test_vars[name] = variable
+            ttk.Scale(
+                rows,
+                from_=lo,
+                to=hi,
+                variable=variable,
+                command=lambda level, parameter=name: (
+                    self.update_parameter_test_value(parameter, level)
+                ),
+            ).grid(row=row, column=1, sticky="ew", pady=3)
+            label = tk.StringVar(value=f"{value:.3f}")
+            self.parameter_test_labels[name] = label
+            ttk.Label(rows, textvariable=label, width=9).grid(
+                row=row, column=2, sticky="e", padx=(8, 0), pady=3
+            )
+        self._set_parameter_test_status(
+            f"Готово: загружено {len(parameters)} параметров рига."
+        )
 
     def run_parameter_test(self, vts_port):
         async def test():
@@ -977,17 +999,14 @@ class Launcher:
             try:
                 await vts.connect(retries=3, retry_delay=0.5)
                 connected = True
-                existing = await vts.get_existing_parameter_names()
-                missing = [
-                    name for name in self.output_parameter_ids
-                    if name not in existing
-                ]
-                for name in missing:
-                    lo, hi = self._parameter_test_range(name)
-                    await vts.create_param(name, lo, hi)
+                parameters = await vts.get_live2d_parameters()
+                if not parameters:
+                    raise RuntimeError(
+                        "Текущий Live2D-риг не вернул параметры."
+                    )
                 self._schedule_parameter_test_ui(
-                    lambda: self._set_parameter_test_status(
-                        "Готово: двигай ползунки."
+                    lambda values=dict(parameters): self.build_parameter_test_rows(
+                        values
                     )
                 )
                 while not self.parameter_test_stop_event.is_set():
@@ -1015,7 +1034,8 @@ class Launcher:
                 if connected:
                     try:
                         await vts.inject({
-                            name: 0.0 for name in self.output_parameter_ids
+                            name: self.parameter_test_defaults.get(name, 0.0)
+                            for name in self.parameter_test_defaults
                         }, face_found=False)
                     except (ConnectionError, OSError, RuntimeError):
                         pass
@@ -1053,6 +1073,9 @@ class Launcher:
             self.parameter_test_window = None
         self.parameter_test_vars.clear()
         self.parameter_test_labels.clear()
+        self.parameter_test_ranges.clear()
+        self.parameter_test_defaults.clear()
+        self.parameter_test_rows_frame = None
 
     def store_parameter_values(self, values):
         with self.parameter_values_lock:

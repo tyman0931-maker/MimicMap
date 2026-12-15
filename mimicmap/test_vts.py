@@ -15,8 +15,20 @@ class StubVTSClient(VTSClient):
         if message_type == "Live2DParameterListRequest":
             return {
                 "parameters": [
-                    {"name": "ParamCheekPuffL", "value": 0.0},
-                    {"name": "ParamCheekPuffR", "value": 0.0},
+                    {
+                        "name": "ParamCheekPuffL",
+                        "value": 0.2,
+                        "min": -1.0,
+                        "max": 1.0,
+                        "defaultValue": 0.0,
+                    },
+                    {
+                        "name": "ParamCheekPuffR",
+                        "value": 0.3,
+                        "min": -1.0,
+                        "max": 1.0,
+                        "defaultValue": 0.0,
+                    },
                 ]
             }
         return {}
@@ -30,6 +42,13 @@ assert "BodyPositionX" not in DEFAULT_PARAMETER_IDS
 
 model_parameters = asyncio.run(client.get_live2d_parameter_names())
 assert model_parameters == {"ParamCheekPuffL", "ParamCheekPuffR"}
+live2d_parameters = asyncio.run(client.get_live2d_parameters())
+assert live2d_parameters["ParamCheekPuffL"] == {
+    "min": -1.0,
+    "max": 1.0,
+    "default": 0.0,
+    "value": 0.2,
+}
 
 inputs = asyncio.run(client.get_input_params())
 assert inputs == {"FaceAngleX": 0.0, "jawOpen": 0.0}

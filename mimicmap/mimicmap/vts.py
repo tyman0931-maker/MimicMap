@@ -121,7 +121,35 @@ class VTSClient:
         parameters = data.get("defaultParameters", []) + data.get("customParameters", [])
         return {parameter["name"] for parameter in parameters if parameter.get("name")}
 
-    async def get_live2d_parameter_names(self):
+    async def get_live2d_parameters(self):
         data = await self._call("Live2DParameterListRequest")
         parameters = data.get("parameters", [])
-        return {parameter["name"] for parameter in parameters if parameter.get("name")}
+        result = {}
+        for parameter in parameters:
+            name = parameter.get("name")
+            if not name:
+                continue
+            min_value = parameter.get("min", parameter.get("minValue", 0.0))
+            max_value = parameter.get("max", parameter.get("maxValue", 1.0))
+            default_value = parameter.get(
+                "defaultValue",
+                parameter.get("default", parameter.get("value", 0.0)),
+            )
+            try:
+                min_value = float(min_value)
+                max_value = float(max_value)
+                default_value = float(default_value)
+            except (TypeError, ValueError):
+                min_value, max_value, default_value = 0.0, 1.0, 0.0
+            if min_value > max_value:
+                min_value, max_value = max_value, min_value
+            result[name] = {
+                "min": min_value,
+                "max": max_value,
+                "default": max(min_value, min(max_value, default_value)),
+                "value": float(parameter.get("value", default_value)),
+            }
+        return result
+
+    async def get_live2d_parameter_names(self):
+        return set(await self.get_live2d_parameters())
