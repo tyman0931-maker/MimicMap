@@ -116,6 +116,7 @@ class Launcher:
         self.parameter_test_ranges = {}
         self.parameter_test_defaults = {}
         self.parameter_test_rows_frame = None
+        self.parameter_test_target_ids = {}
         self.parameter_test_overrides = {}
         self.parameter_test_reset_values = {}
         self.custom_parameter_window = None
@@ -970,6 +971,10 @@ class Launcher:
             name: details["default"]
             for name, details in parameters.items()
         }
+        self.parameter_test_target_ids = {
+            name: f"MimicMap_Test_{name}"
+            for name in parameters
+        }
         with self.parameter_test_values_lock:
             self.parameter_test_values = {
                 name: details["value"]
@@ -998,7 +1003,8 @@ class Launcher:
                 row=row, column=2, sticky="e", padx=(8, 0), pady=3
             )
         self._set_parameter_test_status(
-            f"Готово: загружено {len(parameters)} параметров рига."
+            f"Готово: создано {len(parameters)} custom tracking-параметров. "
+            "Свяжи их с параметрами рига в VTube Studio."
         )
 
     def load_parameter_test_parameters(self, vts_port):
@@ -1011,6 +1017,20 @@ class Launcher:
                     raise RuntimeError(
                         "Текущий Live2D-риг не вернул параметры."
                     )
+                target_ids = {
+                    name: f"MimicMap_Test_{name}"
+                    for name in parameters
+                }
+                existing = await vts.get_existing_parameter_names()
+                for name, details in parameters.items():
+                    target_id = target_ids[name]
+                    if target_id not in existing:
+                        await vts.create_param(
+                            target_id,
+                            details["min"],
+                            details["max"],
+                            details["default"],
+                        )
                 self._schedule_parameter_test_ui(
                     lambda values=dict(parameters): self.build_parameter_test_rows(
                         values
@@ -1058,7 +1078,11 @@ class Launcher:
                         if name == "__reset_all__":
                             with self.parameter_test_values_lock:
                                 self.parameter_test_values = dict(value)
-                            await vts.inject(value, face_found=True)
+                            await vts.inject({
+                                self.parameter_test_target_ids[source_name]:
+                                source_value
+                                for source_name, source_value in value.items()
+                            }, face_found=True)
                             changed = False
                             continue
                         with self.parameter_test_values_lock:
@@ -1067,7 +1091,11 @@ class Launcher:
                     if changed:
                         with self.parameter_test_values_lock:
                             values = dict(self.parameter_test_values)
-                        await vts.inject(values, face_found=True)
+                        await vts.inject({
+                            self.parameter_test_target_ids[source_name]:
+                            source_value
+                            for source_name, source_value in values.items()
+                        }, face_found=True)
                     await asyncio.sleep(1 / 30)
             except (ConnectionError, OSError, RuntimeError, ValueError) as exc:
                 self._schedule_parameter_test_ui(
@@ -1079,7 +1107,8 @@ class Launcher:
                 if connected:
                     try:
                         await vts.inject({
-                            name: self.parameter_test_defaults.get(name, 0.0)
+                            self.parameter_test_target_ids.get(name, name):
+                            self.parameter_test_defaults.get(name, 0.0)
                             for name in self.parameter_test_defaults
                         }, face_found=False)
                     except (ConnectionError, OSError, RuntimeError):
@@ -1097,8 +1126,18 @@ class Launcher:
             overrides = dict(self.parameter_test_overrides)
             reset_values = dict(self.parameter_test_reset_values)
             self.parameter_test_reset_values.clear()
-        outputs.update(overrides)
-        outputs.update(reset_values)
+        for name in overrides:
+            outputs.pop(name, None)
+        for name in reset_values:
+            outputs.pop(name, None)
+        outputs.update({
+            self.parameter_test_target_ids.get(name, name): value
+            for name, value in overrides.items()
+        })
+        outputs.update({
+            self.parameter_test_target_ids.get(name, name): value
+            for name, value in reset_values.items()
+        })
         return outputs
 
     def _schedule_parameter_test_ui(self, callback):
@@ -1132,6 +1171,7 @@ class Launcher:
         self.parameter_test_labels.clear()
         self.parameter_test_ranges.clear()
         self.parameter_test_defaults.clear()
+        self.parameter_test_target_ids.clear()
         self.parameter_test_rows_frame = None
         with self.parameter_test_values_lock:
             self.parameter_test_overrides.clear()
