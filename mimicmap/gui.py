@@ -64,9 +64,11 @@ class Launcher:
             name: _saved_level(saved_sensitivities, name)
             for name in ("blink", "eye_open", "mouth_open", "smile", "brows")
         }
-        self.profile_parameter_ids = [
-            rule.id for rule in Engine.from_file(ROOT / "profile.json").rules
-        ]
+        profile_engine = Engine.from_file(ROOT / "profile.json")
+        self.profile_parameter_ids = [rule.id for rule in profile_engine.rules]
+        self.profile_parameter_ranges = {
+            rule.id: tuple(rule.out_range) for rule in profile_engine.rules
+        }
         custom_parameter_error = None
         try:
             self.custom_parameters = normalize_custom_parameters(
@@ -103,6 +105,14 @@ class Launcher:
         self.parameter_sensitivity_window = None
         self.parameter_values_window = None
         self.parameter_values_tree = None
+        self.parameter_test_window = None
+        self.parameter_test_vars = {}
+        self.parameter_test_labels = {}
+        self.parameter_test_values = {}
+        self.parameter_test_values_lock = threading.Lock()
+        self.parameter_test_queue = queue.Queue()
+        self.parameter_test_stop_event = threading.Event()
+        self.parameter_test_worker = None
         self.custom_parameter_window = None
         self.custom_parameter_rows = []
         self.parameter_id_refresh_thread = None
@@ -182,6 +192,17 @@ class Launcher:
             command=self.open_parameter_values,
         ).grid(
             row=len(slider_names) + 2,
+            column=0,
+            columnspan=3,
+            sticky="ew",
+            pady=(6, 0),
+        )
+        ttk.Button(
+            sensitivity_frame,
+            text="Проверить параметры ползунками…",
+            command=self.open_parameter_test,
+        ).grid(
+            row=len(slider_names) + 3,
             column=0,
             columnspan=3,
             sticky="ew",
@@ -818,6 +839,221 @@ class Launcher:
             self.parameter_values_window = None
             self.parameter_values_tree = None
 
+    def open_parameter_test(self):
+        if self.parameter_test_window is not None:
+            self.parameter_test_window.lift()
+            return
+        if (
+            self.parameter_test_worker is not None
+            and self.parameter_test_worker.is_alive()
+        ):
+            messagebox.showwarning(
+                "Проверка параметров",
+                "Предыдущая проверка ещё закрывается. Повтори попытку через секунду.",
+                parent=self.root,
+            )
+            return
+        if self.worker is not None:
+            messagebox.showwarning(
+                "Проверка параметров",
+                "Сначала останови трекинг, затем проверяй параметры ползунками.",
+                parent=self.root,
+            )
+            return
+
+        window = tk.Toplevel(self.root)
+        self.parameter_test_window = window
+        window.title("Проверка параметров Live2D")
+        window.geometry("680x650")
+        window.transient(self.root)
+        window.protocol("WM_DELETE_WINDOW", self.close_parameter_test)
+
+        container = ttk.Frame(window, padding=10)
+        container.pack(fill="both", expand=True)
+        ttk.Label(
+            container,
+            text=(
+                "Ползунки отправляют значения напрямую в VTube Studio. "
+                "При закрытии окна параметры будут сброшены в ноль."
+            ),
+            wraplength=640,
+        ).pack(anchor="w", pady=(0, 8))
+        ttk.Button(
+            container,
+            text="Сбросить все",
+            command=self.reset_parameter_test_values,
+        ).pack(anchor="e", pady=(0, 8))
+
+        list_frame = ttk.Frame(container)
+        list_frame.pack(fill="both", expand=True)
+        canvas = tk.Canvas(list_frame, highlightthickness=0)
+        scrollbar = ttk.Scrollbar(list_frame, orient="vertical", command=canvas.yview)
+        rows = ttk.Frame(canvas)
+        rows.bind(
+            "<Configure>",
+            lambda event: canvas.configure(scrollregion=canvas.bbox("all")),
+        )
+        canvas.create_window((0, 0), window=rows, anchor="nw")
+        canvas.configure(yscrollcommand=scrollbar.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+        rows.columnconfigure(1, weight=1)
+
+        parameter_ranges = dict(self.profile_parameter_ranges)
+        for item in self.custom_parameters:
+            parameter_ranges[item["id"]] = (0.0, 1.0)
+
+        with self.parameter_test_values_lock:
+            self.parameter_test_values = {
+                name: 0.0 for name in self.output_parameter_ids
+            }
+        for row, name in enumerate(self.output_parameter_ids):
+            lo, hi = parameter_ranges.get(name, (0.0, 1.0))
+            ttk.Label(rows, text=name).grid(
+                row=row, column=0, sticky="w", padx=(0, 8), pady=3
+            )
+            value = tk.DoubleVar(value=0.0)
+            self.parameter_test_vars[name] = value
+            ttk.Scale(
+                rows,
+                from_=lo,
+                to=hi,
+                variable=value,
+                command=lambda level, parameter=name: (
+                    self.update_parameter_test_value(parameter, level)
+                ),
+            ).grid(row=row, column=1, sticky="ew", pady=3)
+            label = tk.StringVar(value="0.000")
+            self.parameter_test_labels[name] = label
+            ttk.Label(rows, textvariable=label, width=9).grid(
+                row=row, column=2, sticky="e", padx=(8, 0), pady=3
+            )
+
+        self.parameter_test_status = ttk.Label(
+            container,
+            text="Подключение к VTube Studio…",
+        )
+        self.parameter_test_status.pack(anchor="w", pady=(8, 0))
+
+        try:
+            vts_port = int(self.vts_port.get())
+        except ValueError:
+            messagebox.showerror(
+                "Проверка параметров",
+                "Порт VTube Studio должен быть числом.",
+                parent=window,
+            )
+            self.close_parameter_test()
+            return
+        self.parameter_test_queue = queue.Queue()
+        self.parameter_test_stop_event.clear()
+        self.parameter_test_worker = threading.Thread(
+            target=self.run_parameter_test,
+            args=(vts_port,),
+            daemon=True,
+        )
+        self.parameter_test_worker.start()
+
+    def update_parameter_test_value(self, name, value):
+        lo, hi = self._parameter_test_range(name)
+        level = max(lo, min(hi, float(value)))
+        with self.parameter_test_values_lock:
+            self.parameter_test_values[name] = level
+        self.parameter_test_labels[name].set(f"{level:.3f}")
+        self.parameter_test_queue.put((name, level))
+
+    def reset_parameter_test_values(self):
+        for name, variable in self.parameter_test_vars.items():
+            variable.set(0.0)
+            self.update_parameter_test_value(name, 0.0)
+
+    def _parameter_test_range(self, name):
+        return self.profile_parameter_ranges.get(name, (0.0, 1.0))
+
+    def run_parameter_test(self, vts_port):
+        async def test():
+            vts = VTSClient(f"ws://127.0.0.1:{vts_port}")
+            connected = False
+            try:
+                await vts.connect(retries=3, retry_delay=0.5)
+                connected = True
+                existing = await vts.get_existing_parameter_names()
+                missing = [
+                    name for name in self.output_parameter_ids
+                    if name not in existing
+                ]
+                for name in missing:
+                    lo, hi = self._parameter_test_range(name)
+                    await vts.create_param(name, lo, hi)
+                self._schedule_parameter_test_ui(
+                    lambda: self._set_parameter_test_status(
+                        "Готово: двигай ползунки."
+                    )
+                )
+                while not self.parameter_test_stop_event.is_set():
+                    changed = False
+                    while True:
+                        try:
+                            name, value = self.parameter_test_queue.get_nowait()
+                        except queue.Empty:
+                            break
+                        with self.parameter_test_values_lock:
+                            self.parameter_test_values[name] = value
+                        changed = True
+                    if changed:
+                        with self.parameter_test_values_lock:
+                            values = dict(self.parameter_test_values)
+                        await vts.inject(values, face_found=True)
+                    await asyncio.sleep(1 / 30)
+            except (ConnectionError, OSError, RuntimeError, ValueError) as exc:
+                self._schedule_parameter_test_ui(
+                    lambda message=str(exc): self._set_parameter_test_status(
+                        f"Ошибка проверки: {message}"
+                    )
+                )
+            finally:
+                if connected:
+                    try:
+                        await vts.inject({
+                            name: 0.0 for name in self.output_parameter_ids
+                        }, face_found=False)
+                    except (ConnectionError, OSError, RuntimeError):
+                        pass
+                await vts.close()
+                self._schedule_parameter_test_ui(
+                    lambda thread=threading.current_thread():
+                        self._finish_parameter_test_worker(thread)
+                )
+
+        asyncio.run(test())
+
+    def _schedule_parameter_test_ui(self, callback):
+        self.ui_callbacks.put(callback)
+
+    def _set_parameter_test_status(self, text):
+        if (
+            self.parameter_test_window is not None
+            and hasattr(self, "parameter_test_status")
+        ):
+            self.parameter_test_status.configure(text=text)
+
+    def _finish_parameter_test_worker(self, worker):
+        if self.parameter_test_worker is worker:
+            self.parameter_test_worker = None
+
+    def close_parameter_test(self):
+        self.parameter_test_stop_event.set()
+        worker = self.parameter_test_worker
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=2)
+        if worker is not None and not worker.is_alive():
+            self.parameter_test_worker = None
+        if self.parameter_test_window is not None:
+            self.parameter_test_window.destroy()
+            self.parameter_test_window = None
+        self.parameter_test_vars.clear()
+        self.parameter_test_labels.clear()
+
     def store_parameter_values(self, values):
         with self.parameter_values_lock:
             self.latest_parameter_values = dict(values)
@@ -1173,6 +1409,7 @@ class Launcher:
     def close(self):
         self.persist_settings()
         self.stop()
+        self.close_parameter_test()
         self.root.destroy()
 
     def run(self):
