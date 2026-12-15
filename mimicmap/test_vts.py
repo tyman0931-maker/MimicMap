@@ -1,6 +1,7 @@
 import asyncio
 import json
 
+from gui import parameter_test_id
 from mimicmap.vts import DEFAULT_PARAMETER_IDS, VTSClient
 
 
@@ -110,3 +111,14 @@ def test_concurrent_calls_match_request_ids():
         await client.close()
 
     asyncio.run(run())
+
+
+def test_parameter_test_ids_are_vts_compatible():
+    identifiers = {
+        parameter_test_id("ParamBrowLY"),
+        parameter_test_id("ParamBrowRY"),
+        parameter_test_id("Param_Angle_Rotation_1_ArtMesh36"),
+    }
+    assert len(identifiers) == 3
+    assert all(4 <= len(name) <= 32 for name in identifiers)
+    assert all(name.isalnum() for name in identifiers)

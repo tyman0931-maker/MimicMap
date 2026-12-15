@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import logging
 import queue
 import threading
@@ -27,6 +28,15 @@ from mimicmap.vts import DEFAULT_PARAMETER_IDS, VTSClient
 
 
 ROOT = resource_path("mimicmap")
+
+
+def parameter_test_id(name):
+    normalized = "".join(character for character in name if character.isalnum())
+    base = f"MMTest{normalized}"
+    if len(base) <= 32:
+        return base
+    digest = hashlib.sha1(name.encode("utf-8")).hexdigest()[:8]
+    return f"{base[:23]}{digest}"
 
 
 def _saved_text(settings, name, default):
@@ -972,7 +982,7 @@ class Launcher:
             for name, details in parameters.items()
         }
         self.parameter_test_target_ids = {
-            name: f"MimicMap_Test_{name}"
+            name: parameter_test_id(name)
             for name in parameters
         }
         with self.parameter_test_values_lock:
@@ -1018,7 +1028,7 @@ class Launcher:
                         "Текущий Live2D-риг не вернул параметры."
                     )
                 target_ids = {
-                    name: f"MimicMap_Test_{name}"
+                    name: parameter_test_id(name)
                     for name in parameters
                 }
                 existing = await vts.get_existing_parameter_names()
