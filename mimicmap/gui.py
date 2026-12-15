@@ -29,6 +29,19 @@ from mimicmap.vts import DEFAULT_PARAMETER_IDS, VTSClient
 
 ROOT = resource_path("mimicmap")
 
+COLORS = {
+    "background": "#111318",
+    "surface": "#1A1D24",
+    "surface_hover": "#252A35",
+    "border": "#303541",
+    "text": "#F2F4F8",
+    "muted": "#A1A8B5",
+    "accent": "#8B7CFF",
+    "accent_active": "#7566E8",
+    "danger": "#D75B70",
+    "preview": "#090A0D",
+}
+
 
 def parameter_test_id(name):
     normalized = "".join(character for character in name if character.isalnum())
@@ -136,6 +149,9 @@ class Launcher:
         self.root.title("MimicMap")
         self.root.resizable(True, True)
         self.root.report_callback_exception = log_callback_exception
+        self.configure_theme()
+        self.root.geometry("1020x940")
+        self.root.minsize(840, 760)
 
         source = _saved_text(settings, "source", "pc-tracker")
         if source not in ("pc-tracker", "hybrid"):
@@ -158,22 +174,51 @@ class Launcher:
             value=saved_preview if isinstance(saved_preview, bool) else True
         )
 
-        frame = ttk.Frame(self.root, padding=16)
+        frame = ttk.Frame(self.root, padding=(22, 18))
         frame.grid(sticky="nsew")
+        self.root.columnconfigure(0, weight=1)
+        self.root.rowconfigure(0, weight=1)
+        frame.columnconfigure(0, weight=1)
+        frame.columnconfigure(1, weight=1)
+        frame.columnconfigure(2, weight=0)
 
-        self.canvas = tk.Canvas(frame, width=560, height=315, background="#202020")
-        self.canvas.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 12))
+        header = ttk.Frame(frame)
+        header.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 14))
+        ttk.Label(header, text="MIMICMAP", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(
+            header,
+            text="FACE TRACKING  /  LIVE2D CONTROL",
+            style="Subtitle.TLabel",
+        ).pack(anchor="w", pady=(2, 0))
 
-        sensitivity_frame = ttk.LabelFrame(frame, text="Чувствительность", padding=8)
-        sensitivity_frame.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(0, 8))
-        ttk.Button(
-            sensitivity_frame, text="Сброс", command=self.reset_sensitivities
-        ).grid(row=0, column=2, sticky="e", pady=(0, 4))
+        self.canvas = tk.Canvas(
+            frame,
+            width=640,
+            height=360,
+            background=COLORS["preview"],
+            highlightthickness=1,
+            highlightbackground=COLORS["border"],
+            highlightcolor=COLORS["accent"],
+        )
+        self.canvas.grid(row=1, column=0, columnspan=3, sticky="nsew", pady=(0, 14))
+
+        sensitivity_frame = ttk.LabelFrame(
+            frame, text="  ЧУВСТВИТЕЛЬНОСТЬ  ", padding=(14, 12)
+        )
+        sensitivity_frame.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(0, 12))
+        sensitivity_frame.columnconfigure(1, weight=1)
         ttk.Button(
             sensitivity_frame,
-            text="Параметры…",
+            text="Сбросить",
+            style="Secondary.TButton",
+            command=self.reset_sensitivities,
+        ).grid(row=0, column=2, sticky="e", pady=(0, 6))
+        ttk.Button(
+            sensitivity_frame,
+            text="Параметры модели",
+            style="Secondary.TButton",
             command=self.open_parameter_sensitivities,
-        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 4))
+        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
 
         slider_names = (
             ("blink", "Чувствительность моргания"),
@@ -184,7 +229,7 @@ class Launcher:
         )
         for row, (key, label) in enumerate(slider_names, start=1):
             ttk.Label(sensitivity_frame, text=label).grid(
-                row=row, column=0, sticky="w", padx=(0, 8), pady=2
+                row=row, column=0, sticky="w", padx=(0, 14), pady=4
             )
             level = self.sensitivities[key]
             value = tk.DoubleVar(value=level)
@@ -195,125 +240,352 @@ class Launcher:
                 to=100,
                 variable=value,
                 command=lambda level, name=key: self.update_sensitivity(name, level),
-            ).grid(row=row, column=1, sticky="ew", pady=2)
+            ).grid(row=row, column=1, sticky="ew", pady=4)
             label_value = tk.StringVar(value=str(level))
             self.sensitivity_labels[key] = label_value
             ttk.Label(sensitivity_frame, textvariable=label_value, width=4).grid(
                 row=row, column=2, sticky="e", padx=(8, 0)
             )
-        sensitivity_frame.columnconfigure(1, weight=1)
         ttk.Button(
             sensitivity_frame,
-            text="Показать все ID и значения…",
+            text="ID и значения",
+            style="Secondary.TButton",
             command=self.open_parameter_values,
         ).grid(
             row=len(slider_names) + 2,
             column=0,
-            columnspan=3,
+            columnspan=1,
             sticky="ew",
-            pady=(6, 0),
+            padx=(0, 4),
+            pady=(10, 0),
         )
         ttk.Button(
             sensitivity_frame,
-            text="Проверить параметры ползунками…",
+            text="Тестировать параметры рига",
+            style="Secondary.TButton",
             command=self.open_parameter_test,
         ).grid(
             row=len(slider_names) + 3,
-            column=0,
+            column=1,
             columnspan=3,
             sticky="ew",
-            pady=(6, 0),
+            padx=(4, 0),
+            pady=(10, 0),
         )
         ttk.Button(
             sensitivity_frame,
-            text="Свои параметры…",
+            text="Свои параметры",
+            style="Secondary.TButton",
             command=self.open_custom_parameters,
         ).grid(
             row=len(slider_names) + 1,
-            column=0,
-            columnspan=3,
+            column=2,
             sticky="ew",
-            pady=(6, 0),
+            padx=(4, 0),
+            pady=(10, 0),
         )
 
-        ttk.Label(frame, text="Режим").grid(row=2, column=0, sticky="w", pady=4)
+        settings_frame = ttk.LabelFrame(
+            frame, text="  ИСТОЧНИКИ И ПОДКЛЮЧЕНИЕ  ", padding=(14, 10)
+        )
+        settings_frame.grid(row=3, column=0, columnspan=3, sticky="ew")
+        settings_frame.columnconfigure(1, weight=1)
+        ttk.Label(settings_frame, text="Режим").grid(row=0, column=0, sticky="w", pady=5)
         self.source_selector = ttk.Combobox(
-            frame,
+            settings_frame,
             textvariable=self.source,
             values=("pc-tracker", "hybrid"),
             state="readonly",
         )
-        self.source_selector.grid(row=2, column=1, columnspan=2, sticky="ew", pady=4)
+        self.source_selector.grid(row=0, column=1, columnspan=2, sticky="ew", pady=5)
 
-        ttk.Label(frame, text="Камера").grid(row=3, column=0, sticky="w", pady=4)
-        ttk.Entry(frame, textvariable=self.camera, width=10).grid(
-            row=3, column=1, sticky="w", pady=4
-        )
-
-        ttk.Label(frame, text="Порт VTube Studio").grid(row=4, column=0, sticky="w", pady=4)
-        ttk.Entry(frame, textvariable=self.vts_port, width=10).grid(
-            row=4, column=1, sticky="w", pady=4
+        ttk.Label(settings_frame, text="Камера").grid(row=1, column=0, sticky="w", pady=5)
+        ttk.Entry(settings_frame, textvariable=self.camera, width=10).grid(
+            row=1, column=1, sticky="w", pady=5
         )
 
-        ttk.Label(frame, text="Трекинг / отправка в VTube Studio (FPS)").grid(
-            row=5, column=0, sticky="w", pady=4
+        ttk.Label(settings_frame, text="Порт VTube Studio").grid(
+            row=2, column=0, sticky="w", pady=5
         )
-        ttk.Spinbox(frame, textvariable=self.fps, from_=1, to=60, width=8).grid(
-            row=5, column=1, sticky="w", pady=4
-        )
-
-        ttk.Label(frame, text="Модель pc-tracker").grid(row=6, column=0, sticky="w", pady=4)
-        ttk.Entry(frame, textvariable=self.model).grid(
-            row=6, column=1, sticky="ew", pady=4
-        )
-        ttk.Button(frame, text="...", width=3, command=self.choose_model).grid(
-            row=6, column=2, padx=(6, 0), pady=4
+        ttk.Entry(settings_frame, textvariable=self.vts_port, width=10).grid(
+            row=2, column=1, sticky="w", pady=5
         )
 
-        ttk.Label(frame, text="Папка OpenSeeFace").grid(
-            row=7, column=0, sticky="w", pady=4
+        ttk.Label(settings_frame, text="Частота (FPS)").grid(
+            row=3, column=0, sticky="w", pady=5
         )
-        ttk.Entry(frame, textvariable=self.openseeface_dir).grid(
-            row=7, column=1, sticky="ew", pady=4
+        ttk.Spinbox(settings_frame, textvariable=self.fps, from_=1, to=60, width=8).grid(
+            row=3, column=1, sticky="w", pady=5
+        )
+
+        ttk.Label(settings_frame, text="Модель pc-tracker").grid(
+            row=4, column=0, sticky="w", pady=5
+        )
+        ttk.Entry(settings_frame, textvariable=self.model).grid(
+            row=4, column=1, sticky="ew", pady=5
         )
         ttk.Button(
-            frame, text="...", width=3, command=self.choose_openseeface_dir
-        ).grid(row=7, column=2, padx=(6, 0), pady=4)
+            settings_frame, text="Обзор", style="Secondary.TButton",
+            command=self.choose_model
+        ).grid(row=4, column=2, padx=(8, 0), pady=5)
 
-        ttk.Label(frame, text="Python OpenSeeFace (необязательно)").grid(
-            row=8, column=0, sticky="w", pady=4
+        ttk.Label(settings_frame, text="Папка OpenSeeFace").grid(
+            row=5, column=0, sticky="w", pady=5
         )
-        ttk.Entry(frame, textvariable=self.openseeface_python).grid(
-            row=8, column=1, sticky="ew", pady=4
+        ttk.Entry(settings_frame, textvariable=self.openseeface_dir).grid(
+            row=5, column=1, sticky="ew", pady=5
         )
         ttk.Button(
-            frame, text="...", width=3, command=self.choose_openseeface_python
-        ).grid(row=8, column=2, padx=(6, 0), pady=4)
+            settings_frame, text="Обзор", style="Secondary.TButton",
+            command=self.choose_openseeface_dir
+        ).grid(row=5, column=2, padx=(8, 0), pady=5)
 
-        ttk.Checkbutton(frame, text="Показывать окно камеры", variable=self.preview).grid(
-            row=9, column=0, columnspan=3, sticky="w", pady=4
+        ttk.Label(settings_frame, text="Python OpenSeeFace").grid(
+            row=6, column=0, sticky="w", pady=5
+        )
+        ttk.Entry(settings_frame, textvariable=self.openseeface_python).grid(
+            row=6, column=1, sticky="ew", pady=5
+        )
+        ttk.Button(
+            settings_frame, text="Обзор", style="Secondary.TButton",
+            command=self.choose_openseeface_python
+        ).grid(row=6, column=2, padx=(8, 0), pady=5)
+
+        ttk.Checkbutton(
+            settings_frame,
+            text="Показывать предпросмотр камеры",
+            variable=self.preview,
+        ).grid(
+            row=7, column=0, columnspan=3, sticky="w", pady=(7, 3)
         )
 
-        self.status = ttk.Label(frame, text="Остановлено")
-        self.status.grid(row=10, column=0, columnspan=3, sticky="w", pady=(12, 4))
+        self.status = ttk.Label(
+            frame, text="●  ОСТАНОВЛЕНО", style="Status.TLabel"
+        )
+        self.status.grid(row=4, column=0, columnspan=3, sticky="w", pady=(13, 5))
 
-        self.start_button = ttk.Button(frame, text="Запустить", command=self.start)
-        self.start_button.grid(row=11, column=0, columnspan=2, sticky="ew", pady=4)
-        self.stop_button = ttk.Button(frame, text="Остановить", command=self.stop, state="disabled")
-        self.stop_button.grid(row=11, column=2, sticky="ew", padx=(6, 0), pady=4)
+        action_frame = ttk.Frame(frame)
+        action_frame.grid(row=5, column=0, columnspan=3, sticky="ew")
+        action_frame.columnconfigure(0, weight=1)
+        action_frame.columnconfigure(1, weight=1)
+        self.start_button = ttk.Button(
+            action_frame, text="▶  Запустить трекинг",
+            style="Accent.TButton", command=self.start
+        )
+        self.start_button.grid(row=0, column=0, sticky="ew", padx=(0, 5), pady=4)
+        self.stop_button = ttk.Button(
+            action_frame, text="■  Остановить",
+            style="Secondary.TButton", command=self.stop, state="disabled"
+        )
+        self.stop_button.grid(row=0, column=1, sticky="ew", padx=(5, 0), pady=4)
 
         self.calibrate_button = ttk.Button(
-            frame, text="Перекалибровать источники", command=self.calibrate, state="disabled"
+            frame, text="Перекалибровать источники",
+            style="Secondary.TButton", command=self.calibrate, state="disabled"
         )
-        self.calibrate_button.grid(row=12, column=0, columnspan=3, sticky="ew", pady=4)
+        self.calibrate_button.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(4, 0))
 
-        frame.columnconfigure(1, weight=1)
+        frame.rowconfigure(1, weight=1)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.root.after(30, self.update_preview)
         if custom_parameter_error:
             messagebox.showwarning(
                 "MimicMap", f"Сохранённые свои параметры некорректны:\n{custom_parameter_error}"
             )
+
+    def configure_theme(self):
+        self.root.configure(background=COLORS["background"])
+        style = ttk.Style(self.root)
+        if "clam" in style.theme_names():
+            style.theme_use("clam")
+
+        style.configure(
+            ".",
+            background=COLORS["background"],
+            foreground=COLORS["text"],
+            font=("Segoe UI", 10),
+        )
+        style.configure("TFrame", background=COLORS["background"])
+        style.configure("TLabel", background=COLORS["background"], foreground=COLORS["text"])
+        style.configure(
+            "Title.TLabel",
+            background=COLORS["background"],
+            foreground=COLORS["text"],
+            font=("Segoe UI Semibold", 23),
+        )
+        style.configure(
+            "Subtitle.TLabel",
+            background=COLORS["background"],
+            foreground=COLORS["muted"],
+            font=("Segoe UI", 9, "bold"),
+        )
+        style.configure(
+            "Status.TLabel",
+            background=COLORS["background"],
+            foreground=COLORS["muted"],
+            font=("Segoe UI", 10, "bold"),
+        )
+        style.configure(
+            "StatusLive.TLabel",
+            background=COLORS["background"],
+            foreground="#5AD6A0",
+            font=("Segoe UI", 10, "bold"),
+        )
+        style.configure(
+            "StatusError.TLabel",
+            background=COLORS["background"],
+            foreground="#FF7285",
+            font=("Segoe UI", 10, "bold"),
+        )
+        style.configure(
+            "StatusCalibrating.TLabel",
+            background=COLORS["background"],
+            foreground=COLORS["accent"],
+            font=("Segoe UI", 10, "bold"),
+        )
+        style.configure(
+            "TLabelframe",
+            background=COLORS["background"],
+            bordercolor=COLORS["border"],
+            relief="solid",
+            borderwidth=1,
+        )
+        style.configure(
+            "TLabelframe.Label",
+            background=COLORS["background"],
+            foreground=COLORS["muted"],
+            font=("Segoe UI", 9, "bold"),
+        )
+        style.configure(
+            "TButton",
+            background=COLORS["surface_hover"],
+            foreground=COLORS["text"],
+            bordercolor=COLORS["border"],
+            padding=(12, 8),
+            relief="flat",
+            font=("Segoe UI", 9, "bold"),
+        )
+        style.map(
+            "TButton",
+            background=[
+                ("disabled", COLORS["surface"]),
+                ("pressed", COLORS["border"]),
+                ("active", COLORS["border"]),
+            ],
+            foreground=[("disabled", COLORS["muted"])],
+        )
+        style.configure(
+            "Secondary.TButton",
+            background=COLORS["surface"],
+            foreground=COLORS["text"],
+            bordercolor=COLORS["border"],
+        )
+        style.map(
+            "Secondary.TButton",
+            background=[
+                ("disabled", COLORS["surface"]),
+                ("pressed", COLORS["border"]),
+                ("active", COLORS["surface_hover"]),
+            ],
+        )
+        style.configure(
+            "Accent.TButton",
+            background=COLORS["accent"],
+            foreground="#FFFFFF",
+            bordercolor=COLORS["accent"],
+            padding=(14, 10),
+            font=("Segoe UI", 10, "bold"),
+        )
+        style.map(
+            "Accent.TButton",
+            background=[
+                ("disabled", COLORS["surface"]),
+                ("pressed", COLORS["accent_active"]),
+                ("active", COLORS["accent_active"]),
+            ],
+        )
+        style.configure(
+            "TEntry",
+            fieldbackground=COLORS["surface"],
+            foreground=COLORS["text"],
+            insertcolor=COLORS["text"],
+            bordercolor=COLORS["border"],
+            padding=(8, 6),
+        )
+        style.configure(
+            "TCombobox",
+            fieldbackground=COLORS["surface"],
+            background=COLORS["surface"],
+            foreground=COLORS["text"],
+            arrowcolor=COLORS["muted"],
+            bordercolor=COLORS["border"],
+            padding=(8, 6),
+        )
+        style.map(
+            "TCombobox",
+            fieldbackground=[("readonly", COLORS["surface"])],
+            foreground=[("readonly", COLORS["text"])],
+            selectbackground=[("readonly", COLORS["surface"])],
+            selectforeground=[("readonly", COLORS["text"])],
+        )
+        style.configure(
+            "TSpinbox",
+            fieldbackground=COLORS["surface"],
+            foreground=COLORS["text"],
+            arrowcolor=COLORS["muted"],
+            bordercolor=COLORS["border"],
+            padding=(7, 5),
+        )
+        style.configure(
+            "TScale",
+            background=COLORS["background"],
+            troughcolor=COLORS["surface"],
+            bordercolor=COLORS["background"],
+            lightcolor=COLORS["accent"],
+            darkcolor=COLORS["accent"],
+        )
+        style.configure(
+            "TCheckbutton",
+            background=COLORS["background"],
+            foreground=COLORS["text"],
+            indicatorcolor=COLORS["surface"],
+            padding=(2, 4),
+        )
+        style.map(
+            "TCheckbutton",
+            background=[("active", COLORS["background"])],
+            indicatorcolor=[
+                ("selected", COLORS["accent"]),
+                ("active", COLORS["surface_hover"]),
+            ],
+        )
+        style.configure(
+            "Treeview",
+            background=COLORS["surface"],
+            fieldbackground=COLORS["surface"],
+            foreground=COLORS["text"],
+            rowheight=27,
+            bordercolor=COLORS["border"],
+        )
+        style.configure(
+            "Treeview.Heading",
+            background=COLORS["surface_hover"],
+            foreground=COLORS["text"],
+            font=("Segoe UI", 9, "bold"),
+            padding=(8, 7),
+        )
+        style.map(
+            "Treeview",
+            background=[("selected", COLORS["accent_active"])],
+            foreground=[("selected", "#FFFFFF")],
+        )
+        style.configure(
+            "Vertical.TScrollbar",
+            background=COLORS["surface"],
+            troughcolor=COLORS["background"],
+            bordercolor=COLORS["background"],
+            arrowcolor=COLORS["muted"],
+        )
 
     def choose_model(self):
         path = filedialog.askopenfilename(
@@ -370,6 +642,7 @@ class Launcher:
             return
 
         window = tk.Toplevel(self.root)
+        window.configure(background=COLORS["background"])
         self.parameter_sensitivity_window = window
         window.title("Чувствительность параметров")
         window.geometry("480x520")
@@ -384,7 +657,11 @@ class Launcher:
 
         list_frame = ttk.Frame(container)
         list_frame.pack(fill="both", expand=True)
-        canvas = tk.Canvas(list_frame, highlightthickness=0)
+        canvas = tk.Canvas(
+            list_frame,
+            highlightthickness=0,
+            background=COLORS["background"],
+        )
         scrollbar = ttk.Scrollbar(list_frame, orient="vertical", command=canvas.yview)
         rows = ttk.Frame(canvas)
         rows.bind(
@@ -431,6 +708,7 @@ class Launcher:
             return
 
         window = tk.Toplevel(self.root)
+        window.configure(background=COLORS["background"])
         self.custom_parameter_window = window
         window.title("Свои параметры VTube Studio")
         window.geometry("860x600")
@@ -465,7 +743,11 @@ class Launcher:
 
         list_frame = ttk.Frame(container)
         list_frame.pack(fill="both", expand=True)
-        canvas = tk.Canvas(list_frame, highlightthickness=0)
+        canvas = tk.Canvas(
+            list_frame,
+            highlightthickness=0,
+            background=COLORS["background"],
+        )
         scrollbar = ttk.Scrollbar(list_frame, orient="vertical", command=canvas.yview)
         rows_frame = ttk.Frame(canvas)
         rows_frame.bind(
@@ -782,6 +1064,7 @@ class Launcher:
             return
 
         window = tk.Toplevel(self.root)
+        window.configure(background=COLORS["background"])
         self.parameter_values_window = window
         window.title("Параметры MimicMap → VTube Studio")
         window.geometry("560x600")
@@ -870,6 +1153,7 @@ class Launcher:
             )
             return
         window = tk.Toplevel(self.root)
+        window.configure(background=COLORS["background"])
         self.parameter_test_window = window
         window.title("Проверка параметров Live2D")
         window.geometry("680x650")
@@ -894,7 +1178,11 @@ class Launcher:
 
         list_frame = ttk.Frame(container)
         list_frame.pack(fill="both", expand=True)
-        canvas = tk.Canvas(list_frame, highlightthickness=0)
+        canvas = tk.Canvas(
+            list_frame,
+            highlightthickness=0,
+            background=COLORS["background"],
+        )
         scrollbar = ttk.Scrollbar(list_frame, orient="vertical", command=canvas.yview)
         rows = ttk.Frame(canvas)
         rows.bind(
@@ -1283,7 +1571,7 @@ class Launcher:
         )
         self.worker.start()
 
-        self.status.configure(text="Работает")
+        self.status.configure(text="●  ТРЕКИНГ АКТИВЕН", style="StatusLive.TLabel")
         self.start_button.configure(state="disabled")
         self.stop_button.configure(state="normal")
         self.source_selector.configure(state="disabled")
@@ -1297,7 +1585,7 @@ class Launcher:
         self.stop_event.set()
         self.worker.join(timeout=2)
         self.worker = None
-        self.status.configure(text="Остановлено")
+        self.status.configure(text="●  ОСТАНОВЛЕНО", style="Status.TLabel")
         self.start_button.configure(state="normal")
         self.stop_button.configure(state="disabled")
         self.source_selector.configure(state="readonly")
@@ -1309,7 +1597,10 @@ class Launcher:
     def calibrate(self):
         if hasattr(self, "source_instance"):
             self.source_instance.reset_calibration()
-            self.status.configure(text="Калибровка: смотри прямо, лицо расслаблено")
+            self.status.configure(
+                text="●  КАЛИБРОВКА — смотри прямо, лицо расслаблено",
+                style="StatusCalibrating.TLabel",
+            )
 
     def run_tracker(self, vts_port, fps):
         async def tracker():
@@ -1416,7 +1707,10 @@ class Launcher:
         self.worker = None
         if hasattr(self, "source_instance"):
             self.source_instance.close()
-        self.status.configure(text=f"Ошибка: {message}")
+        self.status.configure(
+            text=f"●  ОШИБКА: {message}",
+            style="StatusError.TLabel",
+        )
         self.start_button.configure(state="normal")
         self.stop_button.configure(state="disabled")
         self.source_selector.configure(state="readonly")
