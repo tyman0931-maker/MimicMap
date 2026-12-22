@@ -3,40 +3,12 @@ import asyncio
 import json
 import os
 import urllib.request
-from pathlib import Path
 
 from .headzero import HeadZero
 
 MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/face_landmarker/"
              "face_landmarker/float16/1/face_landmarker.task")
 MODEL_PATH = "face_landmarker.task"
-TONGUE_POSE_LIMIT = 15.0
-BLENDSHAPE_NAMES = (
-    "_neutral",
-    "browDownLeft", "browDownRight", "browInnerUp",
-    "browOuterUpLeft", "browOuterUpRight",
-    "cheekPuff", "cheekSquintLeft", "cheekSquintRight",
-    "eyeBlinkLeft", "eyeBlinkRight",
-    "eyeLookDownLeft", "eyeLookDownRight",
-    "eyeLookInLeft", "eyeLookInRight",
-    "eyeLookOutLeft", "eyeLookOutRight",
-    "eyeLookUpLeft", "eyeLookUpRight",
-    "eyeSquintLeft", "eyeSquintRight",
-    "eyeWideLeft", "eyeWideRight",
-    "jawForward", "jawLeft", "jawOpen", "jawRight",
-    "mouthClose", "mouthDimpleLeft", "mouthDimpleRight",
-    "mouthFrownLeft", "mouthFrownRight", "mouthFunnel",
-    "mouthLeft", "mouthLowerDownLeft", "mouthLowerDownRight",
-    "mouthPressLeft", "mouthPressRight", "mouthPucker",
-    "mouthRight", "mouthRollLower", "mouthRollUpper",
-    "mouthShrugLower", "mouthShrugUpper",
-    "mouthSmileLeft", "mouthSmileRight",
-    "mouthStretchLeft", "mouthStretchRight",
-    "mouthUpperUpLeft", "mouthUpperUpRight",
-    "noseSneerLeft", "noseSneerRight",
-)
-
-
 def _cheek_width_ratio(landmarks):
     cheek_width = abs(landmarks[123][0] - landmarks[352][0])
     eye_width = abs(landmarks[33][0] - landmarks[263][0])
@@ -57,46 +29,6 @@ def _mouth_open_ratio(landmarks):
 def _landmark_mouth_open_score(landmarks, baseline):
     score = (_mouth_open_ratio(landmarks) - baseline - 0.015) / 0.12
     return max(0.0, min(1.0, score))
-
-
-def _tongue_pose_is_front_facing(values):
-    return (
-        abs(values.get("headYaw", 0.0)) < TONGUE_POSE_LIMIT
-        and abs(values.get("headPitch", 0.0)) < TONGUE_POSE_LIMIT
-    )
-
-
-def _landmark_features(landmarks):
-    import numpy as np
-
-    points = np.asarray(landmarks, dtype=np.float32)
-    points -= points[1]
-    scale = np.linalg.norm(points[33] - points[263]) + 1e-6
-    return (points / scale).flatten()
-
-
-def _blendshape_vector(values):
-    import numpy as np
-
-    return np.asarray([values.get(k, 0.0) for k in BLENDSHAPE_NAMES], dtype=np.float32)
-
-
-def _mouth_crop(frame, landmarks, size=32):
-    import cv2
-
-    mouth = [61, 291, 0, 17, 13, 14, 78, 308, 81, 178, 311, 402]
-    height, width = frame.shape[:2]
-    xs = [landmarks[i][0] * width for i in mouth]
-    ys = [landmarks[i][1] * height for i in mouth]
-    x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
-    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2 + (y1 - y0) * 0.3
-    half = max(x1 - x0, y1 - y0) * 0.8
-    xa, xb = int(max(0, cx - half)), int(min(width, cx + half))
-    ya, yb = int(max(0, cy - half)), int(min(height, cy + half))
-    crop = frame[ya:yb, xa:xb]
-    if crop.size == 0:
-        return None
-    return cv2.resize(crop, (size, size), interpolation=cv2.INTER_AREA)
 
 
 class MediaPipeSource:
@@ -189,73 +121,6 @@ class MediaPipeSource:
 
     def close(self):
         self._cap.release()
-
-
-class PcTrackerSource(MediaPipeSource):
-    """MediaPipe tracking enhanced by the trained pc-tracker models."""
-
-    def __init__(self, camera=0, model_path=None, jaw_threshold=0.08):
-        super().__init__(camera)
-        import joblib
-
-        if model_path is None:
-            model_path = Path(__file__).resolve().parents[2] / "pc-tracker" / "models.joblib"
-        self.model_path = Path(model_path)
-        if not self.model_path.is_file():
-            raise FileNotFoundError(
-                f"Модель pc-tracker не найдена: {self.model_path}. "
-                "Укажи --pc-tracker-model."
-            )
-        self.models = joblib.load(self.model_path)
-        self.jaw_threshold = jaw_threshold
-        self._cheek_value = 0.0
-        self._tongue_value = 0.0
-
-    def reset_calibration(self):
-        self.reset_head_zero()
-        self._cheek_calibration = []
-        self._cheek_baseline = None
-        self._cheek_calibration_reported = False
-        self.calibration_progress = 0.0
-        self._mouth_calibration = []
-        self._mouth_closed_baseline = None
-        self._cheek_value = 0.0
-        self._tongue_value = 0.0
-
-    def close(self):
-        self._cap.release()
-
-    def read(self):
-        values = super().read()
-        if values is None or self.landmarks is None:
-            return values
-
-        import numpy as np
-
-        cheek_model = self.models.get("cheek")
-        if cheek_model is not None:
-            features = _landmark_features(self.landmarks)
-            features = np.concatenate([features, _blendshape_vector(values)])
-            probability = float(cheek_model.predict_proba([features])[0][1])
-            self._cheek_value = 0.6 * self._cheek_value + 0.4 * probability
-            values["cheekPuff"] = self._cheek_value
-
-        tongue_model = self.models.get("tongue")
-        crop = _mouth_crop(self.frame, self.landmarks)
-        if tongue_model is not None and crop is not None:
-            features = np.concatenate([
-                crop.astype(np.float32).flatten() / 255.0,
-                _blendshape_vector(values),
-            ])
-            probability = float(tongue_model.predict_proba([features])[0][1])
-            if not _tongue_pose_is_front_facing(values):
-                self._tongue_value = 0.0
-            else:
-                if values.get("jawOpen", 0.0) < self.jaw_threshold:
-                    probability = 0.0
-                self._tongue_value = 0.6 * self._tongue_value + 0.4 * probability
-            values["tongueOut"] = self._tongue_value
-        return values
 
 
 class UdpJsonSource:

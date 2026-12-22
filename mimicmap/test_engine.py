@@ -6,7 +6,6 @@ from mimicmap.sources import (
     VoiceTracker,
     _head_position_features,
     _landmark_mouth_open_score,
-    _tongue_pose_is_front_facing,
     _voice_features,
 )
 
@@ -42,6 +41,11 @@ assert out["MouthFunnel"] > 0 and out["MouthPucker"] > 0
 assert abs(out["MouthX"] - 0.3) < 1e-6
 assert abs(out["MouthShrug"] - (0.3 - 0.05) / 0.95) < 1e-6
 assert out["MM_CheekPuff"] > 0.0
+# Each engine carries smoothing state, so these independent inputs need fresh instances.
+subtle_cheek = Engine.from_file(PROFILE).run({"cheekPuff": 0.12})["MM_CheekPuff"]
+rest_cheek = Engine.from_file(PROFILE).run({"cheekPuff": 0.07})["MM_CheekPuff"]
+assert subtle_cheek > 0.1
+assert rest_cheek == 0.0
 assert out["MM_TongueOut"] > 0.0
 closed = [(0.5, 0.5, 0.0) for _ in range(478)]
 closed[61] = (0.4, 0.5, 0.0)
@@ -52,9 +56,6 @@ opened = list(closed)
 opened[14] = (0.5, 0.55, 0.0)
 assert _landmark_mouth_open_score(closed, 0.05) == 0.0
 assert 0.0 < _landmark_mouth_open_score(opened, 0.05) < 1.0
-assert _tongue_pose_is_front_facing({"headYaw": 10, "headPitch": -10})
-assert not _tongue_pose_is_front_facing({"headYaw": 20, "headPitch": 0})
-assert not _tongue_pose_is_front_facing({"headYaw": 0, "headPitch": -20})
 
 matrix = [
     [1.0, 0.0, 0.0, 0.0],

@@ -1,11 +1,12 @@
-"""Диагностический мост MediaPipe + OpenSeeFace (один захват камеры).
+"""Мост MediaPipe + OpenSeeFace с одним захватом камеры.
 
 OpenSeeFace запускается отдельным процессом и получает RGB-кадры через stdin,
-а результаты возвращает бинарными UDP-пакетами. До этапа калибровки/сопоставления
-его значения НЕ подменяют входы MediaPipe.
+а результаты возвращает бинарными UDP-пакетами. OpenSeeFace управляет бровями,
+а Fusion объединяет остальные подключённые каналы.
 """
 from __future__ import annotations
 
+import math
 import socket
 import struct
 import subprocess
@@ -14,12 +15,11 @@ import threading
 import time
 from pathlib import Path
 
-import cv2
 
-from .eyetracker import blendshape_gaze, iris_gaze
+from .eyetracker import blendshape_gaze, openseeface_gaze
 from .fusion import BLEND_CHANNELS, HEAD_CHANNELS, FusionEngine, Obs, clamp
 from .headzero import HeadZero
-from .runtime_paths import user_data_dir
+from .runtime_paths import resource_path, user_data_dir
 
 # Размер пакета следует формату OpenSeeFace facetracker.py / OpenSee.cs.
 _PACKET_SIZE = 1785
@@ -31,6 +31,9 @@ _FEATURES = (
     "mouth_corner_updown_right", "mouth_corner_inout_right",
     "mouth_open", "mouth_wide",
 )
+BROW_DEADZONE = 0.12
+BROW_SMOOTHING = 0.65
+BROW_MAX_STEP = 0.12
 
 
 def parse_openseeface_packet(packet: bytes) -> dict | None:
@@ -48,7 +51,13 @@ def parse_openseeface_packet(packet: bytes) -> dict | None:
         euler = struct.unpack_from("<3f", packet, 49)
         translation = struct.unpack_from("<3f", packet, 61)
         confidences = struct.unpack_from("<68f", packet, 73)
-        # 68 2D landmark points and 70 fitted 3D points follow; feature tail starts at 1729.
+        landmark_values = struct.unpack_from("<136f", packet, 345)
+        # facetracker serializes its row/column coordinates as image x/y here.
+        landmarks = tuple(
+            (landmark_values[index], landmark_values[index + 1])
+            for index in range(0, len(landmark_values), 2)
+        )
+        # 70 fitted 3D points follow the 68 2D landmarks; features start at 1729.
         features = struct.unpack_from("<14f", packet, 1729)
     except struct.error:
         return None
@@ -58,6 +67,8 @@ def parse_openseeface_packet(packet: bytes) -> dict | None:
         "confidence": sum(confidences) / len(confidences),
         "pnp_error": pnp_error,
         "eye_open_right": eye_right, "eye_open_left": eye_left,
+        "landmarks": landmarks,
+        "landmark_confidence": confidences,
         # cv2.RQDecomp3x3 в OpenSeeFace уже даёт градусы
         "head_pitch": euler[0],
         "head_yaw": euler[1],
@@ -70,11 +81,20 @@ def parse_openseeface_packet(packet: bytes) -> dict | None:
 
 class OpenSeeFaceBridge:
     def __init__(self, repo_dir, python_executable=None, width=640, height=360, fps=30, model=3):
-        self.repo_dir = Path(repo_dir).expanduser().resolve()
-        self.script = self.repo_dir / "facetracker.py"
+        self.bundled = getattr(sys, "frozen", False)
+        if self.bundled:
+            self.repo_dir = resource_path("OpenSeeFace-runtime")
+            self.script = self.repo_dir / "facetracker.exe"
+            self.python = str(self.script)
+        else:
+            self.repo_dir = Path(repo_dir).expanduser().resolve()
+            self.script = self.repo_dir / "facetracker.py"
+            self.python = python_executable or sys.executable
         if not self.script.is_file():
-            raise FileNotFoundError(f"Не найден OpenSeeFace facetracker.py: {self.script}")
-        self.python = python_executable or sys.executable
+            raise FileNotFoundError(
+                f"Не найден OpenSeeFace {'facetracker.exe' if self.bundled else 'facetracker.py'}: "
+                f"{self.script}"
+            )
         self.width, self.height, self.fps = int(width), int(height), int(fps)
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("127.0.0.1", 0))
@@ -87,17 +107,17 @@ class OpenSeeFaceBridge:
         self._closed = False
         self._stop = threading.Event()
         self._receiver = threading.Thread(target=self._receive, daemon=True)
-        cmd = [self.python, str(self.script), "--raw-rgb", "1", "-W", str(self.width),
-               "-H", str(self.height), "-F", str(self.fps), "-c", "0", "-m", "1",
-               "--faces", "1", "--model", str(int(model)), "--gaze-tracking", "1",
-               "--silent", "1", "--ip", "127.0.0.1", "--port", str(self.port)]
+        cmd = [str(self.script)] if self.bundled else [
+            self.python, str(self.script)
+        ]
+        cmd.extend([
+            "--raw-rgb", "1", "-W", str(self.width),
+            "-H", str(self.height), "-F", str(self.fps), "-c", "0", "-m", "1",
+            "--faces", "1", "--model", str(int(model)), "--gaze-tracking", "1",
+            "--silent", "1", "--ip", "127.0.0.1", "--port", str(self.port),
+        ])
         self.log_path = user_data_dir() / "logs" / "openseeface.log"
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
-        if getattr(sys, "frozen", False) and not python_executable:
-            raise RuntimeError(
-                "В EXE для Hybrid укажи обычный python.exe с установленными "
-                "зависимостями OpenSeeFace."
-            )
         self._log = open(self.log_path, "wb")
         try:
             self.process = subprocess.Popen(
@@ -117,7 +137,7 @@ class OpenSeeFaceBridge:
         time.sleep(0.15)
         if self.process.poll() is not None:
             self.close()
-            raise RuntimeError("OpenSeeFace не запустился. Проверь Python, onnxruntime, папку models и зависимости из README. "
+            raise RuntimeError("OpenSeeFace не запустился. Проверь встроенные файлы и модель трекера. "
                                f"Подробности: {self.log_path}")
 
     def _receive(self):
@@ -145,6 +165,8 @@ class OpenSeeFaceBridge:
         self._has_frame.set()
 
     def _write(self):
+        import cv2
+
         while not self._stop.is_set():
             if not self._has_frame.wait(0.25):
                 continue
@@ -189,13 +211,17 @@ class OpenSeeFaceBridge:
 
 
 class HybridDiagnosticSource:
-    """PcTracker/MediaPipe остаётся главным источником; OpenSeeFace получает те же кадры."""
+    """MediaPipe остаётся главным источником; OpenSeeFace получает те же кадры."""
     def __init__(self, camera=0, openseeface_dir=None, openseeface_python=None, model=3,
-                 pc_tracker_model=None):
-        if not openseeface_dir:
+                 tongue_threshold=0.62, tongue_min_duration=1.0):
+        if not getattr(sys, "frozen", False) and not openseeface_dir:
             raise ValueError("Для режима hybrid укажи папку OpenSeeFace (--openseeface-dir).")
-        from .sources import PcTrackerSource
-        self.primary = PcTrackerSource(camera, model_path=pc_tracker_model)
+        from .sources import MediaPipeSource
+        self.primary = MediaPipeSource(
+            camera,
+            tongue_threshold=tongue_threshold,
+            tongue_min_duration=tongue_min_duration,
+        )
         self.bridge = None
         try:
             self.bridge = OpenSeeFaceBridge(openseeface_dir, openseeface_python, model=model)
@@ -219,6 +245,20 @@ class HybridDiagnosticSource:
         self.primary.reset_calibration()
         self.head_zero.reset()
 
+    @property
+    def calibration_status(self):
+        return {
+            "mediapipe": self.primary.calibration_status,
+            "openseeface": {
+                "head": {
+                    "progress": min(
+                        len(self.head_zero.samples) / self.head_zero.frames, 1.0
+                    ),
+                    "ready": self.head_zero.zero is not None,
+                },
+            },
+        }
+
     def read(self):
         values = self.primary.read()
         self.frame, self.landmarks = self.primary.frame, self.primary.landmarks
@@ -228,7 +268,7 @@ class HybridDiagnosticSource:
         self.bridge.submit(self.frame)
         rx = self.bridge.latest_rx
         packet, packet_at = rx if rx else (None, 0.0)
-        fresh = packet is not None and time.monotonic() - packet_at < 0.5
+        fresh = not self.bridge.error and packet is not None and time.monotonic() - packet_at < 0.5
         self.debug = packet if fresh else {}
         self.packet_at = packet_at if fresh else 0.0
         if values is None:
@@ -273,6 +313,213 @@ def _osf_head_quality(packet):
     return _osf_quality(packet) / (1.0 + max(0.0, pnp - 10.0) / 10.0)
 
 
+class _BrowSignalFilter:
+    def __init__(
+        self,
+        deadzone=BROW_DEADZONE,
+        smoothing=BROW_SMOOTHING,
+        right_gain=1.0,
+        left_gain=1.0,
+    ):
+        self.deadzone = deadzone
+        self.smoothing = smoothing
+        self.right_gain = clamp(float(right_gain), 0.0, 3.0)
+        self.left_gain = clamp(float(left_gain), 0.0, 3.0)
+        self.reset()
+
+    def reset(self):
+        self._last_timestamp = None
+        self.left = 0.0
+        self.right = 0.0
+        self._left_sign = 0
+        self._right_sign = 0
+        self._left_pending_sign = 0
+        self._right_pending_sign = 0
+        self._left_pending_frames = 0
+        self._right_pending_frames = 0
+
+    def configure(self, deadzone, smoothing, right_gain=1.0, left_gain=1.0):
+        self.deadzone = clamp(float(deadzone), 0.0, 0.3)
+        self.smoothing = clamp(float(smoothing), 0.0, 0.9)
+        self.right_gain = clamp(float(right_gain), 0.0, 3.0)
+        self.left_gain = clamp(float(left_gain), 0.0, 3.0)
+
+    def apply(self, left, right, timestamp=None):
+        # The camera can read the same UDP packet on several consecutive frames.
+        if timestamp is not None and timestamp == self._last_timestamp:
+            return self._apply_deadzone(self.left), self._apply_deadzone(self.right)
+        self._last_timestamp = timestamp
+        left = clamp(left * self.left_gain, -1.0, 1.0)
+        right = clamp(right * self.right_gain, -1.0, 1.0)
+        if self.smoothing <= 0.0:
+            self.left = left
+            self.right = right
+            return (
+                self._apply_deadzone(self.left),
+                self._apply_deadzone(self.right),
+            )
+        left = self._confirmed_value(left, "left")
+        right = self._confirmed_value(right, "right")
+        left_target = self.smoothing * self.left + (1.0 - self.smoothing) * left
+        right_target = self.smoothing * self.right + (1.0 - self.smoothing) * right
+        self.left = self._limit_step(self.left, left_target)
+        self.right = self._limit_step(self.right, right_target)
+        return (
+            self._apply_deadzone(self.left),
+            self._apply_deadzone(self.right),
+        )
+
+    def _confirmed_value(self, value, side):
+        sign = 1 if value > self.deadzone else -1 if value < -self.deadzone else 0
+        confirmed = getattr(self, f"_{side}_sign")
+        pending = getattr(self, f"_{side}_pending_sign")
+        pending_frames = getattr(self, f"_{side}_pending_frames")
+
+        if sign == 0:
+            setattr(self, f"_{side}_pending_sign", 0)
+            setattr(self, f"_{side}_pending_frames", 0)
+            return value
+
+        if confirmed == 0:
+            setattr(self, f"_{side}_sign", sign)
+            setattr(self, f"_{side}_pending_sign", 0)
+            setattr(self, f"_{side}_pending_frames", 0)
+            return value
+
+        if sign == confirmed:
+            setattr(self, f"_{side}_pending_sign", 0)
+            setattr(self, f"_{side}_pending_frames", 0)
+            return value
+
+        if sign == pending:
+            pending_frames += 1
+        else:
+            pending = sign
+            pending_frames = 1
+        setattr(self, f"_{side}_pending_sign", pending)
+        setattr(self, f"_{side}_pending_frames", pending_frames)
+
+        if pending_frames >= 3:
+            setattr(self, f"_{side}_sign", sign)
+            setattr(self, f"_{side}_pending_sign", 0)
+            setattr(self, f"_{side}_pending_frames", 0)
+            return value
+        return 0.0
+
+    def _limit_step(self, previous, target):
+        if abs(previous) <= 0.02:
+            return target
+        delta = target - previous
+        if abs(delta) <= BROW_MAX_STEP:
+            return target
+        return previous + math.copysign(BROW_MAX_STEP, delta)
+
+    def _apply_deadzone(self, value):
+        magnitude = abs(value)
+        if magnitude <= self.deadzone:
+            return 0.0
+        adjusted = (magnitude - self.deadzone) / (1.0 - self.deadzone)
+        return math.copysign(adjusted, value)
+
+
+BROW_ROLL_LIMIT_DEGREES = 25.0
+
+
+def _brow_head_roll_is_safe(head_roll):
+    if head_roll is None:
+        return True
+    try:
+        roll = float(head_roll)
+    except (TypeError, ValueError):
+        return True
+    return math.isfinite(roll) and abs(roll) < BROW_ROLL_LIMIT_DEGREES
+
+
+def _openseeface_brow_blendshapes(packet, signal_filter=None, head_roll=None):
+    """Converts OpenSeeFace's signed brow motion into 0..1 brow blendshapes."""
+    if not _brow_head_roll_is_safe(head_roll):
+        return None
+    try:
+        confidence = float(packet.get("confidence", 0.0)) if packet else 0.0
+    except (TypeError, ValueError):
+        confidence = 0.0
+    if (
+        not packet
+        or not packet.get("success")
+        or not math.isfinite(confidence)
+        or confidence < 0.70
+    ):
+        return None
+    signals = _openseeface_brow_signals(packet)
+    if signals is None:
+        return None
+    left, right = signals
+    left = clamp(left, -1.0, 1.0)
+    right = clamp(right, -1.0, 1.0)
+    if signal_filter is not None:
+        left, right = signal_filter.apply(left, right, packet.get("timestamp"))
+    left_up, right_up = clamp(left), clamp(right)
+    left_down, right_down = clamp(-left), clamp(-right)
+    return {
+        "browInnerUp": min(left_up, right_up),
+        "browOuterUpLeft": left_up,
+        "browOuterUpRight": right_up,
+        "browDownLeft": left_down,
+        "browDownRight": right_down,
+    }
+
+
+def _openseeface_brow_signals(packet):
+    if not packet or not packet.get("success"):
+        return None
+    try:
+        left = float(packet["eyebrow_up_down_left"])
+        right = float(packet["eyebrow_up_down_right"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not math.isfinite(left) or not math.isfinite(right):
+        return None
+    return left, right
+
+
+def _use_openseeface_brows(result, packet, signal_filter=None, head_roll=None):
+    raw_signals = _openseeface_brow_signals(packet)
+    blendshapes = _openseeface_brow_blendshapes(
+        packet, signal_filter, head_roll
+    )
+    result["hybrid_brows_openseeface"] = float(blendshapes is not None)
+    result["osf_brow_left_raw"] = raw_signals[0] if raw_signals is not None else 0.0
+    result["osf_brow_right_raw"] = raw_signals[1] if raw_signals is not None else 0.0
+    result["osf_brow_left"] = (
+        blendshapes["browOuterUpLeft"] - blendshapes["browDownLeft"]
+        if blendshapes is not None else 0.0
+    )
+    result["osf_brow_right"] = (
+        blendshapes["browOuterUpRight"] - blendshapes["browDownRight"]
+        if blendshapes is not None else 0.0
+    )
+    if blendshapes is not None:
+        result.update(blendshapes)
+    elif signal_filter is not None:
+        # Keep the current MediaPipe values and discard history from the lost signal.
+        signal_filter.reset()
+
+
+def _couple_brows_to_blinks(result, strength=0.15):
+    for side, blink_key, up_key, down_key in (
+        ("Left", "eyeBlinkLeft", "browOuterUpLeft", "browDownLeft"),
+        ("Right", "eyeBlinkRight", "browOuterUpRight", "browDownRight"),
+    ):
+        del side
+        blink = clamp(float(result.get(blink_key, 0.0)), 0.0, 1.0)
+        if blink <= 0.0:
+            continue
+        coupling = clamp(blink * strength, 0.0, strength)
+        result[down_key] = clamp(float(result.get(down_key, 0.0)) + coupling)
+        result[up_key] = clamp(float(result.get(up_key, 0.0)) * (1.0 - coupling))
+    return result
+
+
 class HybridFusionSource(HybridDiagnosticSource):
     """MediaPipe + OpenSeeFace через Fusion Engine.
 
@@ -281,21 +528,57 @@ class HybridFusionSource(HybridDiagnosticSource):
     """
 
     def __init__(self, camera=0, openseeface_dir=None, openseeface_python=None, model=3,
-                 swap_eyes=False, config=None, pc_tracker_model=None):
+                 swap_eyes=False, config=None, tongue_threshold=0.62,
+                 tongue_min_duration=1.0):
         super().__init__(
             camera, openseeface_dir, openseeface_python, model,
-            pc_tracker_model=pc_tracker_model,
+            tongue_threshold=tongue_threshold,
+            tongue_min_duration=tongue_min_duration,
         )
         self.swap_eyes = swap_eyes  # True, если левый/правый глаз OpenSeeFace перепутаны с MediaPipe
         self.fusion = FusionEngine(config)
+        self.brow_signal_filter = _BrowSignalFilter()
+        self.flow_metrics = None
+
+    @property
+    def calibration_status(self):
+        status = self.fusion.status.get("verified", {})
+
+        def verified_progress(source, channels):
+            source_status = status.get(source, {})
+            complete = sum(bool(source_status.get(channel, False)) for channel in channels)
+            total = len(channels)
+            return {
+                "progress": complete / total if total else 1.0,
+                "complete": complete,
+                "total": total,
+                "ready": complete == total,
+            }
+
+        return {
+            **super().calibration_status,
+            "fusion": {
+                "openseeface_head": verified_progress("openseeface", HEAD_CHANNELS),
+                "openseeface_gaze": verified_progress(
+                    "eyetracker", ("gazeX", "gazeY")
+                ),
+            },
+        }
+
+    def set_brow_filter_settings(
+        self, deadzone, smoothing, right_gain=1.0, left_gain=1.0
+    ):
+        self.brow_signal_filter.configure(deadzone, smoothing, right_gain, left_gain)
 
     def reset_head_zero(self):
         super().reset_head_zero()
         self.fusion.reset_tracking()
+        self.brow_signal_filter.reset()
 
     def reset_calibration(self):
         super().reset_calibration()
-        self.fusion.reset_tracking()
+        self.fusion.reset_calibration()
+        self.brow_signal_filter.reset()
 
     def _observations(self, result, now):
         """Переводит значения источников в единые каналы Fusion Engine."""
@@ -325,19 +608,26 @@ class HybridFusionSource(HybridDiagnosticSource):
             if key in result:
                 geometry[ch] = Obs(result[key], 1.0, now)
 
-        pc_tracker = {}
-        if "pcTrackerCheekPuff" in result:
-            pc_tracker["cheekPuff"] = Obs(result["pcTrackerCheekPuff"], 1.0, now)
-
+        packet = self.debug
+        gaze_started = time.perf_counter()
+        gaze = openseeface_gaze(packet)
+        gaze_inference_ms = (time.perf_counter() - gaze_started) * 1000.0
+        result["openseeface_gaze_inference_ms"] = gaze_inference_ms
         eyetracker = {}
-        iris = iris_gaze(self.landmarks)
-        if iris is not None:
-            gaze_x, gaze_y, quality = iris
-            eyetracker["gazeX"] = Obs(gaze_x, quality, now)
-            eyetracker["gazeY"] = Obs(gaze_y, quality, now)
+        if gaze is not None:
+            gaze_x, gaze_y, quality = gaze
+            result["openseeface_gaze_x"] = gaze_x
+            result["openseeface_gaze_y"] = gaze_y
+            result["openseeface_gaze_quality"] = quality
+            gaze_at = self.packet_at if self.packet_at else now
+            eyetracker["gazeX"] = Obs(gaze_x, quality, gaze_at)
+            eyetracker["gazeY"] = Obs(gaze_y, quality, gaze_at)
+        else:
+            result["openseeface_gaze_x"] = 0.0
+            result["openseeface_gaze_y"] = 0.0
+            result["openseeface_gaze_quality"] = 0.0
 
         openseeface = {}
-        packet = self.debug
         if packet and packet.get("success") and self.packet_at:
             t, q_blend = self.packet_at, _osf_quality(packet)
             if head_ready:
@@ -355,22 +645,111 @@ class HybridFusionSource(HybridDiagnosticSource):
         return {
             "mediapipe": mediapipe,
             "geometry": geometry,
-            "pc_tracker": pc_tracker,
             "openseeface": openseeface,
             "eyetracker": eyetracker,
+        }
+
+    def _update_flow_metrics(self, now, result=None, fusion_ms=None):
+        packet_age_ms = (
+            max(0.0, now - self.packet_at) * 1000.0
+            if self.packet_at else None
+        )
+        osf_fresh = (
+            bool(self.debug.get("success"))
+            and packet_age_ms is not None
+            and packet_age_ms <= 500.0
+        )
+        tracker_loaded = getattr(self.primary, "_tongue_tracker", None) is not None
+        if result is not None:
+            gaze_quality = float(result.get("openseeface_gaze_quality", 0.0))
+            gaze_ms = result.get("openseeface_gaze_inference_ms")
+        else:
+            gaze_quality = 0.0
+            gaze_ms = None
+        tongue_ms = (
+            getattr(self.primary, "tongue_tracking_ms", None)
+            if result is not None else None
+        )
+        gaze_weights = self.fusion.status.get("weights", {})
+        gaze_used = result is not None and (
+            gaze_weights.get("gazeX", {}).get("eyetracker", 0.0) > 0.0
+            or gaze_weights.get("gazeY", {}).get("eyetracker", 0.0) > 0.0
+        )
+        osf_weights = self.fusion.status.get("weights", {})
+        osf_used = bool(result and result.get("hybrid_brows_openseeface")) or any(
+            osf_weights.get(channel, {}).get("openseeface", 0.0) > 0.0
+            for channel in HEAD_CHANNELS + BLEND_CHANNELS
+        )
+        self.flow_metrics = {
+            "mode": "hybrid",
+            "calibration": self.calibration_status,
+            "mediapipe": {
+                "status": "active" if result is not None else "no_face",
+                "ms": getattr(self.primary, "inference_ms", None),
+            },
+            "openseeface": {
+                "status": (
+                    "error" if getattr(getattr(self, "bridge", None), "error", None)
+                    else "active" if osf_fresh
+                    else "offline"
+                ),
+                "age_ms": packet_age_ms,
+                "lag_ms": self.fusion.status.get("latency", {}).get(
+                    "openseeface", 0.0
+                ) * 1000.0,
+                "confidence": float(self.debug.get("confidence", 0.0)),
+                "used": osf_used,
+            },
+            "osf_gaze": {
+                "status": (
+                    "active" if gaze_used
+                    else "calibrating" if gaze_quality > 0.0
+                    else "no_signal"
+                ),
+                "quality": gaze_quality,
+                "ms": gaze_ms,
+            },
+            "tongue": {
+                "status": (
+                    "active" if tracker_loaded and result is not None
+                    else "no_face" if tracker_loaded
+                    else "offline"
+                ),
+                "ms": tongue_ms,
+                "confidence": (
+                    float(result.get("tongueConfidence", 0.0))
+                    if result is not None else 0.0
+                ),
+            },
+            "fusion": {
+                "status": "active" if result is not None else "waiting",
+                "ms": fusion_ms,
+            },
         }
 
     def read(self):
         result = super().read()
         if result is None or self.frame is None:
+            self.brow_signal_filter.reset()
+            self._update_flow_metrics(time.monotonic())
             return result
+        relative_roll = (
+            result.get("osf_head_roll") if self.head_zero.zero is not None else None
+        )
+        _use_openseeface_brows(
+            result, self.debug, self.brow_signal_filter, relative_roll
+        )
         result.setdefault("tongueOut", 0.0)
         now = time.monotonic()
-        fused = self.fusion.update(now, self._observations(result, now))
+        observations = self._observations(result, now)
+        fusion_started = time.perf_counter()
+        fused = self.fusion.update(now, observations)
+        fusion_ms = (time.perf_counter() - fusion_started) * 1000.0
         for ch, value in fused.items():
             if ch in result:
                 result[f"mp_{ch}"] = result[ch]
             result[ch] = value
+        _couple_brows_to_blinks(result)
         if "gazeX" in fused:
             gaze_x = clamp(fused["gazeX"], -1.0, 1.0)
             result.update({
@@ -394,4 +773,18 @@ class HybridFusionSource(HybridDiagnosticSource):
             result[f"fusion_verified_{name}"] = float(status["verified"]["openseeface"][ch])
         result["fusion_sign_gaze"] = float(status["sign"]["eyetracker"]["gazeX"])
         result["fusion_verified_gaze"] = float(status["verified"]["eyetracker"]["gazeX"])
+        result["fusion_sign_gaze_y"] = float(
+            status["sign"]["eyetracker"].get("gazeY", 1)
+        )
+        result["fusion_verified_gaze_y"] = float(
+            status["verified"]["eyetracker"].get("gazeY", False)
+        )
+        gaze_weights = status["weights"]
+        result["fusion_osf_gaze_active_x"] = float(
+            gaze_weights.get("gazeX", {}).get("eyetracker", 0.0) > 0.0
+        )
+        result["fusion_osf_gaze_active_y"] = float(
+            gaze_weights.get("gazeY", {}).get("eyetracker", 0.0) > 0.0
+        )
+        self._update_flow_metrics(now, result, fusion_ms)
         return result

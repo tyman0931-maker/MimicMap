@@ -7,5 +7,7 @@
 *.log
 build/
 dist/
+/app/
+/xyz.zip
 /OpenSeeFace/
 /pc-tracker/

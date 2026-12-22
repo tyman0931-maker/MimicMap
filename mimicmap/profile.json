@@ -36,8 +36,8 @@
     },
     {
       "id": "MM_CheekPuff",
-      "expr": "cheekPuff",
-      "deadzone": 0.1,
+      "expr": "min(1.0, cheekPuff * 2.2)",
+      "deadzone": 0.16,
       "smooth": 0.5
     },
     {

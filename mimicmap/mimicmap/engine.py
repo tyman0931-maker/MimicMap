@@ -103,6 +103,27 @@ class _Scope(dict):
         return self._inputs.get(key, 0.0)
 
 
+def _add_profile_inputs(values):
+    """Fill legacy profile signals from blendshapes, keeping explicit tracker values."""
+    for side, short in (("Left", "L"), ("Right", "R")):
+        for name in ("browDown", "browOuterUp", "eyeWide", "cheekSquint"):
+            values.setdefault(name + short, values.get(name + side, 0.0))
+        values.setdefault(
+            "mouthCorner" + side,
+            values.get("mouthSmile" + side, 0.0) - values.get("mouthFrown" + side, 0.0),
+        )
+    values.setdefault("jawSide", values.get("jawRight", 0.0) - values.get("jawLeft", 0.0))
+    for output, first, second in (
+        ("mouthUpperLipRaise", "mouthUpperUpLeft", "mouthUpperUpRight"),
+        ("mouthLowerLipDrop", "mouthLowerDownLeft", "mouthLowerDownRight"),
+        ("mouthPress", "mouthPressLeft", "mouthPressRight"),
+        ("mouthRoll", "mouthRollUpper", "mouthRollLower"),
+        ("mouthDimple", "mouthDimpleLeft", "mouthDimpleRight"),
+        ("mouthStretch", "mouthStretchLeft", "mouthStretchRight"),
+    ):
+        values.setdefault(output, (values.get(first, 0.0) + values.get(second, 0.0)) / 2)
+
+
 class Engine:
     def __init__(self, rules):
         self.rules = rules
@@ -128,6 +149,7 @@ class Engine:
             return value / 50.0
 
         adjusted = dict(inputs)
+        adjusted.setdefault("jawOpenRaw", inputs.get("blendshapeJawOpen", inputs.get("jawOpen", 0.0)))
         for key in ("eyeBlinkLeft", "eyeBlinkRight"):
             adjusted[key] = max(0.0, min(1.0, adjusted.get(key, 0.0) * gain("blink")))
         adjusted["jawOpen"] = max(
@@ -143,6 +165,7 @@ class Engine:
         ):
             adjusted[key] = max(0.0, min(1.0, adjusted.get(key, 0.0) * gain("brows")))
 
+        _add_profile_inputs(adjusted)
         values = {r.id: r.process(adjusted) for r in self.rules}
         eye_open_gain = gain("eye_open")
         exponent = 1.0 / max(eye_open_gain, 0.1)

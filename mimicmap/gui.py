@@ -2,18 +2,22 @@ import asyncio
 import hashlib
 import logging
 import queue
+import sys
 import threading
+import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from mimicmap.logging_setup import configure_logging, log_callback_exception
-from mimicmap.runtime_paths import resource_path
+from mimicmap.logging_setup import (
+    configure_logging,
+    configure_tracking_logging,
+    log_callback_exception,
+    log_tracking_frame,
+)
+from mimicmap.runtime_paths import app_resource_dir
 
 LOG_PATH = configure_logging()
-
-import cv2
-from PIL import Image, ImageTk
 
 from mimicmap.engine import Engine
 from mimicmap.custom_parameters import (
@@ -21,13 +25,14 @@ from mimicmap.custom_parameters import (
     compute_custom_outputs,
     normalize_custom_parameters,
 )
+from mimicmap.camera_devices import camera_choice_labels, enumerate_camera_devices
 from mimicmap.gui_settings import load_settings, save_settings
 from mimicmap.hybrid import HybridFusionSource
-from mimicmap.sources import PcTrackerSource, VoiceTracker, VOICE_PARAMETER_IDS
+from mimicmap.sources import MediaPipeSource, VoiceTracker, VOICE_PARAMETER_IDS
 from mimicmap.vts import DEFAULT_PARAMETER_IDS, VTSClient
 
 
-ROOT = resource_path("mimicmap")
+ROOT = app_resource_dir()
 
 COLORS = {
     "background": "#111318",
@@ -59,14 +64,14 @@ def _saved_text(settings, name, default):
     return default
 
 
-def _saved_level(settings, name, default=50):
+def _saved_level(settings, name, default=50, maximum=100):
     if not isinstance(settings, dict):
         return default
     try:
         value = round(float(settings.get(name, default)))
     except (TypeError, ValueError):
         return default
-    return max(0, min(100, value))
+    return max(0, min(maximum, value))
 
 
 class Launcher:
@@ -79,14 +84,67 @@ class Launcher:
 
         self.worker = None
         self.stop_event = threading.Event()
-        self.frames = queue.Queue(maxsize=2)
+        self.preview_updates = queue.Queue(maxsize=2)
+        self.camera_scan_results = queue.Queue()
+        self.camera_scan_in_progress = False
+        self.camera_scan_stop = threading.Event()
+        self.camera_choices = {}
+        self.camera_last_scan_error = None
+        self.diagnostics_window = None
+        self.diagnostics_canvas = None
+        self.diagnostics_open = False
+        self.fusion_flow_window = None
+        self.fusion_flow_canvas = None
+        self.fusion_flow_lock = threading.Lock()
+        self.fusion_flow_metrics = None
+        self.fusion_flow_updated_at = None
+        self.calibrate_button = None
+        self.fusion_calibration_hint = None
+        self.latest_preview = (None, None)
         self.ui_callbacks = queue.Queue()
         self.sensitivity_lock = threading.Lock()
+        self.tracker_status_lock = threading.Lock()
+        self.tracker_status_signature = None
+        self.tracker_status_state = "stopped"
+        self.tracker_status_message = "●  ОСТАНОВЛЕНО"
+        self.tracker_status_style = "Status.TLabel"
+        self.tracking_started_at = None
+        self.osf_last_online_at = None
+        self.last_calibration_percent = None
         saved_sensitivities = settings.get("sensitivities")
-        self.sensitivities = {
-            name: _saved_level(saved_sensitivities, name)
-            for name in ("blink", "eye_open", "mouth_open", "smile", "brows")
+        sensitivity_defaults = {
+            "blink": 50,
+            "eye_open": 50,
+            "mouth_open": 50,
+            "smile": 50,
+            "brows": 50,
+            "brow_deadzone": 12,
+            "brow_smoothing": 65,
+            "brow_left_gain": 100,
+            "brow_right_gain": 100,
+            "tongue_threshold": 62,
+            "tongue_min_duration": 1000,
         }
+        self.sensitivities = {
+            name: _saved_level(
+                saved_sensitivities,
+                name,
+                default,
+                maximum=(
+                    300 if name in ("brow_left_gain", "brow_right_gain")
+                    else 3000 if name == "tongue_min_duration"
+                    else 95 if name == "tongue_threshold"
+                    else 100
+                ),
+            )
+            for name, default in sensitivity_defaults.items()
+        }
+        self.sensitivities["brow_deadzone"] = min(
+            30, self.sensitivities["brow_deadzone"]
+        )
+        self.sensitivities["brow_smoothing"] = min(
+            90, self.sensitivities["brow_smoothing"]
+        )
         profile_engine = Engine.from_file(ROOT / "profile.json")
         self.profile_parameter_ids = [rule.id for rule in profile_engine.rules]
         self.profile_parameter_ranges = {
@@ -123,6 +181,8 @@ class Launcher:
         self.parameter_values_lock = threading.Lock()
         self.sensitivity_vars = {}
         self.sensitivity_labels = {}
+        self.brow_settings_window = None
+        self.tongue_settings_window = None
         self.parameter_sensitivity_vars = {}
         self.parameter_sensitivity_labels = {}
         self.parameter_sensitivity_window = None
@@ -146,23 +206,23 @@ class Launcher:
         self.custom_parameter_rows = []
         self.parameter_id_refresh_thread = None
         self.root = tk.Tk()
+        self.root.iconbitmap(default=str(ROOT / "feather.ico"))
         self.root.title("MimicMap")
         self.root.resizable(True, True)
         self.root.report_callback_exception = log_callback_exception
         self.configure_theme()
-        self.root.geometry("1020x940")
-        self.root.minsize(840, 760)
+        self.root.geometry("1380x900")
+        self.root.minsize(1120, 760)
 
-        source = _saved_text(settings, "source", "pc-tracker")
-        if source not in ("pc-tracker", "hybrid"):
-            source = "pc-tracker"
+        source = _saved_text(settings, "source", "mediapipe")
+        if source == "pc-tracker":
+            source = "mediapipe"
+        if source not in ("mediapipe", "hybrid"):
+            source = "mediapipe"
         self.source = tk.StringVar(value=source)
         self.camera = tk.StringVar(value=_saved_text(settings, "camera", "0"))
         self.vts_port = tk.StringVar(value=_saved_text(settings, "vts_port", "8001"))
         self.fps = tk.StringVar(value=_saved_text(settings, "fps", "30"))
-        self.model = tk.StringVar(value=_saved_text(
-            settings, "model", str(resource_path("pc-tracker/models.joblib"))
-        ))
         self.openseeface_dir = tk.StringVar(
             value=_saved_text(settings, "openseeface_dir", "")
         )
@@ -173,6 +233,13 @@ class Launcher:
         self.preview = tk.BooleanVar(
             value=saved_preview if isinstance(saved_preview, bool) else True
         )
+        saved_log_mode = _saved_text(settings, "tracking_log_mode", "full")
+        self.tracking_log_mode = (
+            saved_log_mode if saved_log_mode in ("full", "errors") else "full"
+        )
+        self.full_tracking_log = tk.BooleanVar(
+            value=self.tracking_log_mode == "full"
+        )
 
         frame = ttk.Frame(self.root, padding=(22, 18))
         frame.grid(sticky="nsew")
@@ -180,19 +247,40 @@ class Launcher:
         self.root.rowconfigure(0, weight=1)
         frame.columnconfigure(0, weight=1)
         frame.columnconfigure(1, weight=1)
-        frame.columnconfigure(2, weight=0)
+        frame.rowconfigure(1, weight=1)
 
         header = ttk.Frame(frame)
-        header.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 14))
+        header.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 14))
         ttk.Label(header, text="MIMICMAP", style="Title.TLabel").pack(anchor="w")
         ttk.Label(
             header,
             text="FACE TRACKING  /  LIVE2D CONTROL",
             style="Subtitle.TLabel",
         ).pack(anchor="w", pady=(2, 0))
+        ttk.Button(
+            header,
+            text="Поток Fusion",
+            style="Secondary.TButton",
+            command=self.open_fusion_flow,
+        ).pack(side="right", anchor="n", padx=(8, 0))
+        ttk.Button(
+            header,
+            text="Показатели",
+            style="Secondary.TButton",
+            command=self.open_diagnostics,
+        ).pack(side="right", anchor="n")
+
+        preview_panel = ttk.Frame(frame)
+        preview_panel.grid(row=1, column=0, sticky="nsew", padx=(0, 14))
+        preview_panel.columnconfigure(0, weight=1)
+        preview_panel.rowconfigure(0, weight=1)
+
+        controls_panel = ttk.Frame(frame)
+        controls_panel.grid(row=1, column=1, sticky="nsew")
+        controls_panel.columnconfigure(0, weight=1)
 
         self.canvas = tk.Canvas(
-            frame,
+            preview_panel,
             width=640,
             height=360,
             background=COLORS["preview"],
@@ -200,12 +288,13 @@ class Launcher:
             highlightbackground=COLORS["border"],
             highlightcolor=COLORS["accent"],
         )
-        self.canvas.grid(row=1, column=0, columnspan=3, sticky="nsew", pady=(0, 14))
+        self.canvas.grid(row=0, column=0, sticky="nsew", pady=(0, 14))
+        self._draw_preview_metrics()
 
         sensitivity_frame = ttk.LabelFrame(
-            frame, text="  ЧУВСТВИТЕЛЬНОСТЬ  ", padding=(14, 12)
+            controls_panel, text="  ЧУВСТВИТЕЛЬНОСТЬ  ", padding=(14, 12)
         )
-        sensitivity_frame.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(0, 12))
+        sensitivity_frame.grid(row=0, column=0, sticky="ew", pady=(0, 12))
         sensitivity_frame.columnconfigure(1, weight=1)
         ttk.Button(
             sensitivity_frame,
@@ -215,17 +304,28 @@ class Launcher:
         ).grid(row=0, column=2, sticky="e", pady=(0, 6))
         ttk.Button(
             sensitivity_frame,
+            text="Брови",
+            style="Secondary.TButton",
+            command=self.open_brow_settings,
+        ).grid(row=0, column=0, sticky="w", pady=(0, 6), padx=(0, 4))
+        ttk.Button(
+            sensitivity_frame,
+            text="Язык",
+            style="Secondary.TButton",
+            command=self.open_tongue_settings,
+        ).grid(row=0, column=0, sticky="w", pady=(0, 6), padx=(55, 4))
+        ttk.Button(
+            sensitivity_frame,
             text="Параметры модели",
             style="Secondary.TButton",
             command=self.open_parameter_sensitivities,
-        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
+        ).grid(row=0, column=1, sticky="w", pady=(0, 6), padx=(4, 0))
 
         slider_names = (
             ("blink", "Чувствительность моргания"),
             ("eye_open", "Чувствительность открытия глаз"),
             ("mouth_open", "Чувствительность открытия рта"),
             ("smile", "Чувствительность улыбки"),
-            ("brows", "Чувствительность движения бровей"),
         )
         for row, (key, label) in enumerate(slider_names, start=1):
             ttk.Label(sensitivity_frame, text=label).grid(
@@ -234,10 +334,15 @@ class Launcher:
             level = self.sensitivities[key]
             value = tk.DoubleVar(value=level)
             self.sensitivity_vars[key] = value
+            scale_maximum = {
+                "brow_deadzone": 30,
+                "brow_smoothing": 90,
+                "brow_right_gain": 300,
+            }.get(key, 100)
             ttk.Scale(
                 sensitivity_frame,
                 from_=0,
-                to=100,
+                to=scale_maximum,
                 variable=value,
                 command=lambda level, name=key: self.update_sensitivity(name, level),
             ).grid(row=row, column=1, sticky="ew", pady=4)
@@ -286,23 +391,38 @@ class Launcher:
         )
 
         settings_frame = ttk.LabelFrame(
-            frame, text="  ИСТОЧНИКИ И ПОДКЛЮЧЕНИЕ  ", padding=(14, 10)
+            controls_panel, text="  ИСТОЧНИКИ И ПОДКЛЮЧЕНИЕ  ", padding=(14, 10)
         )
-        settings_frame.grid(row=3, column=0, columnspan=3, sticky="ew")
+        settings_frame.grid(row=1, column=0, sticky="ew")
         settings_frame.columnconfigure(1, weight=1)
         ttk.Label(settings_frame, text="Режим").grid(row=0, column=0, sticky="w", pady=5)
         self.source_selector = ttk.Combobox(
             settings_frame,
             textvariable=self.source,
-            values=("pc-tracker", "hybrid"),
+            values=("mediapipe", "hybrid"),
             state="readonly",
         )
         self.source_selector.grid(row=0, column=1, columnspan=2, sticky="ew", pady=5)
 
         ttk.Label(settings_frame, text="Камера").grid(row=1, column=0, sticky="w", pady=5)
-        ttk.Entry(settings_frame, textvariable=self.camera, width=10).grid(
-            row=1, column=1, sticky="w", pady=5
+        self.camera_label = tk.StringVar(value="Поиск камер…")
+        self.camera_selector = ttk.Combobox(
+            settings_frame,
+            textvariable=self.camera_label,
+            state="readonly",
         )
+        self.camera_selector.grid(
+            row=1, column=1, sticky="ew", pady=5
+        )
+        self.camera_selector.bind(
+            "<<ComboboxSelected>>", self.select_camera_device
+        )
+        self.camera_scan_status = tk.StringVar(value="Обнаружение устройств…")
+        ttk.Label(
+            settings_frame, textvariable=self.camera_scan_status,
+            style="Subtitle.TLabel",
+        ).grid(row=1, column=2, sticky="w", padx=(8, 0), pady=5)
+        self.root.after(0, self.refresh_camera_devices)
 
         ttk.Label(settings_frame, text="Порт VTube Studio").grid(
             row=2, column=0, sticky="w", pady=5
@@ -318,54 +438,74 @@ class Launcher:
             row=3, column=1, sticky="w", pady=5
         )
 
-        ttk.Label(settings_frame, text="Модель pc-tracker").grid(
+        self.openseeface_dir_label = ttk.Label(
+            settings_frame, text="Папка OpenSeeFace"
+        )
+        self.openseeface_dir_label.grid(
             row=4, column=0, sticky="w", pady=5
         )
-        ttk.Entry(settings_frame, textvariable=self.model).grid(
+        self.openseeface_dir_entry = ttk.Entry(
+            settings_frame, textvariable=self.openseeface_dir
+        )
+        self.openseeface_dir_entry.grid(
             row=4, column=1, sticky="ew", pady=5
         )
-        ttk.Button(
-            settings_frame, text="Обзор", style="Secondary.TButton",
-            command=self.choose_model
-        ).grid(row=4, column=2, padx=(8, 0), pady=5)
-
-        ttk.Label(settings_frame, text="Папка OpenSeeFace").grid(
-            row=5, column=0, sticky="w", pady=5
-        )
-        ttk.Entry(settings_frame, textvariable=self.openseeface_dir).grid(
-            row=5, column=1, sticky="ew", pady=5
-        )
-        ttk.Button(
+        self.openseeface_dir_button = ttk.Button(
             settings_frame, text="Обзор", style="Secondary.TButton",
             command=self.choose_openseeface_dir
-        ).grid(row=5, column=2, padx=(8, 0), pady=5)
+        )
+        self.openseeface_dir_button.grid(row=4, column=2, padx=(8, 0), pady=5)
 
-        ttk.Label(settings_frame, text="Python OpenSeeFace").grid(
-            row=6, column=0, sticky="w", pady=5
+        self.openseeface_python_label = ttk.Label(
+            settings_frame, text="Python OpenSeeFace"
         )
-        ttk.Entry(settings_frame, textvariable=self.openseeface_python).grid(
-            row=6, column=1, sticky="ew", pady=5
+        self.openseeface_python_label.grid(
+            row=5, column=0, sticky="w", pady=5
         )
-        ttk.Button(
+        self.openseeface_python_entry = ttk.Entry(
+            settings_frame, textvariable=self.openseeface_python
+        )
+        self.openseeface_python_entry.grid(
+            row=5, column=1, sticky="ew", pady=5
+        )
+        self.openseeface_python_button = ttk.Button(
             settings_frame, text="Обзор", style="Secondary.TButton",
             command=self.choose_openseeface_python
-        ).grid(row=6, column=2, padx=(8, 0), pady=5)
+        )
+        self.openseeface_python_button.grid(
+            row=5, column=2, padx=(8, 0), pady=5
+        )
+        if getattr(sys, "frozen", False):
+            self.openseeface_dir_label.configure(text="OpenSeeFace")
+            self.openseeface_dir.set("Встроен в MimicMap.exe")
+            self.openseeface_dir_entry.configure(state="disabled")
+            self.openseeface_dir_button.configure(state="disabled")
+            self.openseeface_python_label.configure(text="Среда Python")
+            self.openseeface_python.set("Не требуется")
+            self.openseeface_python_entry.configure(state="disabled")
+            self.openseeface_python_button.configure(state="disabled")
 
         ttk.Checkbutton(
             settings_frame,
-            text="Показывать предпросмотр камеры",
+            text="Обновлять показатели (без видео с камеры)",
             variable=self.preview,
         ).grid(
-            row=7, column=0, columnspan=3, sticky="w", pady=(7, 3)
+            row=6, column=0, columnspan=3, sticky="w", pady=(7, 3)
         )
+        ttk.Checkbutton(
+            settings_frame,
+            text="Полный лог (выкл. — только ошибки)",
+            variable=self.full_tracking_log,
+            command=self.update_tracking_log_mode,
+        ).grid(row=7, column=0, columnspan=3, sticky="w", pady=(3, 0))
 
         self.status = ttk.Label(
-            frame, text="●  ОСТАНОВЛЕНО", style="Status.TLabel"
+            preview_panel, text="●  ОСТАНОВЛЕНО", style="Status.TLabel"
         )
-        self.status.grid(row=4, column=0, columnspan=3, sticky="w", pady=(13, 5))
+        self.status.grid(row=1, column=0, sticky="w", pady=(0, 5))
 
-        action_frame = ttk.Frame(frame)
-        action_frame.grid(row=5, column=0, columnspan=3, sticky="ew")
+        action_frame = ttk.Frame(preview_panel)
+        action_frame.grid(row=2, column=0, sticky="ew")
         action_frame.columnconfigure(0, weight=1)
         action_frame.columnconfigure(1, weight=1)
         self.start_button = ttk.Button(
@@ -379,13 +519,6 @@ class Launcher:
         )
         self.stop_button.grid(row=0, column=1, sticky="ew", padx=(5, 0), pady=4)
 
-        self.calibrate_button = ttk.Button(
-            frame, text="Перекалибровать источники",
-            style="Secondary.TButton", command=self.calibrate, state="disabled"
-        )
-        self.calibrate_button.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(4, 0))
-
-        frame.rowconfigure(1, weight=1)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.root.after(30, self.update_preview)
         if custom_parameter_error:
@@ -435,6 +568,12 @@ class Launcher:
             "StatusError.TLabel",
             background=COLORS["background"],
             foreground="#FF7285",
+            font=("Segoe UI", 10, "bold"),
+        )
+        style.configure(
+            "StatusWarning.TLabel",
+            background=COLORS["background"],
+            foreground="#FFC66D",
             font=("Segoe UI", 10, "bold"),
         )
         style.configure(
@@ -587,13 +726,440 @@ class Launcher:
             arrowcolor=COLORS["muted"],
         )
 
-    def choose_model(self):
-        path = filedialog.askopenfilename(
-            title="Выбери models.joblib",
-            filetypes=(("Модель pc-tracker", "models.joblib"), ("Все файлы", "*.*")),
+    def open_diagnostics(self):
+        if self.diagnostics_window is not None:
+            try:
+                self.diagnostics_window.lift()
+                return
+            except tk.TclError:
+                self.diagnostics_window = None
+                self.diagnostics_canvas = None
+                self.diagnostics_open = False
+
+        window = tk.Toplevel(self.root)
+        window.title("Показатели трекинга")
+        window.geometry("760x420")
+        window.minsize(680, 360)
+        window.configure(background=COLORS["background"])
+        window.protocol("WM_DELETE_WINDOW", self.close_diagnostics)
+        self.diagnostics_window = window
+        self.diagnostics_open = True
+        self.diagnostics_canvas = tk.Canvas(
+            window,
+            width=720,
+            height=360,
+            background=COLORS["preview"],
+            highlightthickness=1,
+            highlightbackground=COLORS["border"],
+            highlightcolor=COLORS["accent"],
         )
-        if path:
-            self.model.set(path)
+        self.diagnostics_canvas.pack(fill="both", expand=True, padx=12, pady=12)
+        self._draw_preview_metrics(*self.latest_preview, canvas=self.diagnostics_canvas)
+
+    def open_fusion_flow(self):
+        if self.fusion_flow_window is not None:
+            try:
+                self.fusion_flow_window.lift()
+                return
+            except tk.TclError:
+                self.fusion_flow_window = None
+                self.fusion_flow_canvas = None
+                self.calibrate_button = None
+                self.fusion_calibration_hint = None
+
+        window = tk.Toplevel(self.root)
+        window.title("Головы → Fusion")
+        window.geometry("1000x740")
+        window.minsize(940, 680)
+        window.configure(background=COLORS["background"])
+        window.protocol("WM_DELETE_WINDOW", self.close_fusion_flow)
+        self.fusion_flow_window = window
+        controls = ttk.Frame(window, padding=(12, 12, 12, 0))
+        controls.pack(fill="x")
+        self.calibrate_button = ttk.Button(
+            controls,
+            text="Перекалибровать источники",
+            style="Secondary.TButton",
+            command=self.calibrate,
+            state=(
+                "normal"
+                if self.worker is not None and self.source.get() == "hybrid"
+                else "disabled"
+            ),
+        )
+        self.calibrate_button.pack(side="left")
+        self.fusion_calibration_hint = tk.StringVar(
+            value="Смотри прямо и расслабь лицо; затем плавно двигай головой и взглядом."
+        )
+        ttk.Label(
+            controls,
+            textvariable=self.fusion_calibration_hint,
+            style="Subtitle.TLabel",
+        ).pack(side="left", padx=(12, 0))
+        self.fusion_flow_canvas = tk.Canvas(
+            window,
+            background=COLORS["preview"],
+            highlightthickness=1,
+            highlightbackground=COLORS["border"],
+            highlightcolor=COLORS["accent"],
+        )
+        self.fusion_flow_canvas.pack(fill="both", expand=True, padx=12, pady=12)
+        self._refresh_fusion_flow()
+
+    def close_fusion_flow(self):
+        window = self.fusion_flow_window
+        self.fusion_flow_window = None
+        self.fusion_flow_canvas = None
+        self.calibrate_button = None
+        self.fusion_calibration_hint = None
+        if window is not None:
+            try:
+                window.destroy()
+            except tk.TclError:
+                pass
+
+    def update_fusion_flow_metrics(self, metrics):
+        with self.fusion_flow_lock:
+            self.fusion_flow_metrics = dict(metrics) if metrics is not None else None
+            self.fusion_flow_updated_at = time.monotonic()
+
+    def _refresh_fusion_flow(self):
+        canvas = self.fusion_flow_canvas
+        if canvas is None:
+            return
+        with self.fusion_flow_lock:
+            metrics = (
+                dict(self.fusion_flow_metrics)
+                if self.fusion_flow_metrics is not None else None
+            )
+            updated_at = self.fusion_flow_updated_at
+        if self.worker is None:
+            state = "stopped"
+        elif metrics is None:
+            state = "unsupported"
+        elif metrics.get("mode") != "hybrid":
+            state = "unsupported"
+        elif updated_at is None or time.monotonic() - updated_at > 1.0:
+            state = "stale"
+        else:
+            state = "live"
+        self._draw_fusion_flow(canvas, metrics, state)
+        if self.fusion_flow_window is not None:
+            self.root.after(250, self._refresh_fusion_flow)
+
+    def _draw_fusion_flow(self, canvas, metrics, state):
+        canvas.delete("all")
+        canvas.create_text(
+            24, 20, anchor="nw", text="ПОТОК СИГНАЛОВ → FUSION",
+            fill=COLORS["accent"], font=("Segoe UI", 13, "bold"),
+        )
+        explanation = {
+            "stopped": "Запусти трекинг в режиме Hybrid, чтобы увидеть потоки в реальном времени.",
+            "unsupported": (
+                "Потоки Fusion доступны в режиме Hybrid; калибровки источников показаны ниже."
+            ),
+            "stale": "Данные не обновлялись больше секунды — поток мог остановиться.",
+            "live": "Задержка инференса/пакета и состояние сигнала обновляются в реальном времени.",
+        }[state]
+        canvas.create_text(
+            24, 48, anchor="nw", text=explanation,
+            fill=COLORS["muted"], font=("Segoe UI", 10),
+        )
+
+        entries = (
+            ("mediapipe", "MediaPipe", "Fusion"),
+            ("openseeface", "OpenSeeFace", "Fusion"),
+            ("osf_gaze", "Зрачки · OpenSeeFace", "Fusion"),
+            ("tongue", "Mouth ROI · Color", "VTube Studio"),
+        )
+        colors = {
+            "active": "#44D18A",
+            "calibrating": "#F0B44D",
+            "no_face": "#F0B44D",
+            "no_signal": "#E45B70",
+            "no_model": "#E45B70",
+            "offline": "#E45B70",
+            "error": "#E45B70",
+            "stopped": COLORS["muted"],
+            "unsupported": COLORS["muted"],
+            "stale": COLORS["muted"],
+        }
+        status_text = {
+            "active": "РАБОТАЕТ",
+            "calibrating": "СИГНАЛ ЕСТЬ · FUSION КАЛИБРУЕТ",
+            "no_face": "ЛИЦО НЕ НАЙДЕНО",
+            "no_signal": "НЕТ СИГНАЛА ЗРАЧКА",
+            "no_model": "ONNX-МОДЕЛЬ НЕ НАЙДЕНА",
+            "offline": "НЕТ СВЕЖИХ ПАКЕТОВ",
+            "error": "ОШИБКА ИСТОЧНИКА",
+            "stopped": "ТРЕКИНГ ОСТАНОВЛЕН",
+            "unsupported": "НУЖЕН РЕЖИМ HYBRID",
+            "stale": "НЕТ СВЕЖИХ ДАННЫХ",
+        }
+
+        def display_state(metric):
+            return state if state != "live" else metric.get("status", "offline")
+
+        fusion_box = (475, 185, 650, 310)
+        output_box = (785, 205, 955, 285)
+        rows = (105, 185, 265, 345)
+        for index, (key, _, target) in enumerate(entries):
+            metric = metrics.get(key, {}) if metrics else {}
+            source_state = display_state(metric)
+            color = colors.get(source_state, COLORS["muted"])
+            y = rows[index]
+            end_x = fusion_box[0] if target == "Fusion" else output_box[0]
+            end_y = (
+                fusion_box[1] + 30 + index * 20
+                if target == "Fusion"
+                else output_box[1] + 45
+            )
+            start_x = 270
+            start_y = y + 26
+            if target == "Fusion":
+                canvas.create_line(
+                    start_x, start_y, end_x, end_y,
+                    fill=color, width=3, arrow=tk.LAST,
+                    arrowshape=(12, 14, 5),
+                )
+            else:
+                canvas.create_line(
+                    start_x, start_y, 700, start_y, 700, end_y, end_x, end_y,
+                    fill=color, width=3, arrow=tk.LAST,
+                    arrowshape=(12, 14, 5),
+                )
+
+        for index, (key, label, _) in enumerate(entries):
+            metric = metrics.get(key, {}) if metrics else {}
+            source_state = display_state(metric)
+            color = colors.get(source_state, COLORS["muted"])
+            y = rows[index]
+            canvas.create_rectangle(
+                24, y, 270, y + 54, fill=COLORS["surface"],
+                outline=COLORS["border"], width=1,
+            )
+            canvas.create_text(
+                36, y + 8, anchor="nw", text=label,
+                fill=COLORS["text"], font=("Segoe UI", 10, "bold"),
+            )
+            canvas.create_text(
+                36, y + 31, anchor="nw",
+                text=status_text.get(source_state, "ОЖИДАНИЕ"),
+                fill=color, font=("Segoe UI", 8, "bold"),
+            )
+            if key == "mediapipe":
+                detail = self._format_flow_ms("Инференс", metric.get("ms"))
+            elif key == "openseeface":
+                detail = (
+                    f"Fusion lag {metric.get('lag_ms', 0.0):.0f} ms"
+                    f" · пакет "
+                    f"{self._format_flow_ms('', metric.get('age_ms'))}"
+                )
+            elif key == "osf_gaze":
+                detail = (
+                    f"Качество {metric.get('quality', 0.0):.2f}"
+                    f" · {self._format_flow_ms('расчёт', metric.get('ms'))}"
+                )
+            else:
+                detail = (
+                    f"score={metric.get('confidence', 0.0):.2f}"
+                    f" · {self._format_flow_ms('анализ', metric.get('ms'))}"
+                )
+            canvas.create_text(
+                286, y + 4, anchor="nw", text=detail,
+                fill=COLORS["muted"], font=("Consolas", 9),
+            )
+
+        canvas.create_rectangle(
+            *fusion_box, fill=COLORS["surface"], outline=COLORS["accent"], width=2,
+        )
+        canvas.create_text(
+            (fusion_box[0] + fusion_box[2]) / 2, fusion_box[1] + 28,
+            text="FUSION", fill=COLORS["accent"],
+            font=("Segoe UI", 14, "bold"),
+        )
+        fusion_metric = metrics.get("fusion", {}) if metrics else {}
+        fusion_status = (
+            "ОБЪЕДИНЯЕТ СИГНАЛЫ"
+            if state == "live" and fusion_metric.get("status") == "active"
+            else "ОЖИДАЕТ КАДР"
+        )
+        canvas.create_text(
+            (fusion_box[0] + fusion_box[2]) / 2, fusion_box[1] + 57,
+            text=fusion_status, fill=COLORS["text"],
+            font=("Segoe UI", 9),
+        )
+        canvas.create_text(
+            (fusion_box[0] + fusion_box[2]) / 2, fusion_box[1] + 86,
+            text=self._format_flow_ms("расчёт", fusion_metric.get("ms")),
+            fill=COLORS["muted"], font=("Consolas", 9),
+        )
+        canvas.create_line(
+            fusion_box[2], 247, output_box[0], 247,
+            fill=COLORS["accent"], width=3, arrow=tk.LAST,
+            arrowshape=(12, 14, 5),
+        )
+        canvas.create_rectangle(
+            *output_box, fill=COLORS["surface"], outline=COLORS["border"], width=1,
+        )
+        canvas.create_text(
+            (output_box[0] + output_box[2]) / 2, output_box[1] + 27,
+            text="VTube Studio", fill=COLORS["text"],
+            font=("Segoe UI", 10, "bold"),
+        )
+        canvas.create_text(
+            (output_box[0] + output_box[2]) / 2, output_box[1] + 50,
+            text="параметры модели", fill=COLORS["muted"],
+            font=("Segoe UI", 8),
+        )
+        canvas.create_text(
+            700, rows[3] + 41, anchor="w",
+            text="ONNX → VTS напрямую, мимо Fusion",
+            fill=COLORS["muted"], font=("Segoe UI", 8),
+        )
+        self._draw_calibration_status(canvas, metrics)
+
+    def _draw_calibration_status(self, canvas, metrics):
+        x1, y1, x2, y2 = 24, 422, 955, 650
+        canvas.create_rectangle(
+            x1, y1, x2, y2,
+            fill=COLORS["surface"], outline=COLORS["border"], width=1,
+        )
+        canvas.create_text(
+            x1 + 14, y1 + 10, anchor="nw",
+            text="КАЛИБРОВКА ИСТОЧНИКОВ",
+            fill=COLORS["accent"], font=("Segoe UI", 10, "bold"),
+        )
+
+        calibration = metrics.get("calibration", {}) if metrics else {}
+        mediapipe = calibration.get("mediapipe", {})
+        openseeface = calibration.get("openseeface", {})
+        fusion = calibration.get("fusion", {})
+        rows = (
+            ("MediaPipe · нейтральное положение головы", mediapipe.get("head")),
+            ("MediaPipe · база щёк", mediapipe.get("cheeks")),
+            ("MediaPipe · рот закрыт", mediapipe.get("mouth")),
+            ("OpenSeeFace · нейтральное положение головы", openseeface.get("head")),
+            ("Fusion · оси головы OpenSeeFace", fusion.get("openseeface_head")),
+            ("Fusion · направление взгляда OpenSeeFace", fusion.get("openseeface_gaze")),
+        )
+        for index, (label, item) in enumerate(rows):
+            y = y1 + 39 + index * 27
+            canvas.create_text(
+                x1 + 14, y, anchor="nw", text=label,
+                fill=COLORS["text"], font=("Segoe UI", 9),
+            )
+            bar_left, bar_right = x1 + 390, x2 - 105
+            bar_top, bar_bottom = y + 3, y + 15
+            canvas.create_rectangle(
+                bar_left, bar_top, bar_right, bar_bottom,
+                fill=COLORS["background"], outline=COLORS["border"],
+            )
+            if item is None:
+                detail = "недоступно в этом режиме"
+                color = COLORS["muted"]
+                progress = 0.0
+            else:
+                progress = max(0.0, min(1.0, float(item.get("progress", 0.0))))
+                ready = bool(item.get("ready"))
+                color = "#44D18A" if ready else "#F0B44D"
+                if "complete" in item and "total" in item:
+                    detail = f"{item['complete']}/{item['total']} осей"
+                else:
+                    detail = "ГОТОВО" if ready else f"{progress:.0%}"
+            if progress > 0.0:
+                canvas.create_rectangle(
+                    bar_left + 1,
+                    bar_top + 1,
+                    bar_left + 1 + (bar_right - bar_left - 2) * progress,
+                    bar_bottom - 1,
+                    fill=color,
+                    outline="",
+                )
+            canvas.create_text(
+                x2 - 14, y, anchor="ne", text=detail,
+                fill=color, font=("Segoe UI", 8, "bold"),
+            )
+        canvas.create_text(
+            x1 + 14, y2 - 6, anchor="sw",
+            text="3D-модель OpenSeeFace подстраивается под лицо автоматически.",
+            fill=COLORS["muted"], font=("Segoe UI", 8),
+        )
+
+    @staticmethod
+    def _format_flow_ms(label, value):
+        if value is None:
+            return f"{label} —" if label else "—"
+        return f"{label} {float(value):.1f} ms" if label else f"{float(value):.1f} ms"
+
+    def close_diagnostics(self):
+        window = self.diagnostics_window
+        self.diagnostics_window = None
+        self.diagnostics_canvas = None
+        self.diagnostics_open = False
+        if window is not None:
+            try:
+                window.destroy()
+            except tk.TclError:
+                pass
+
+    def refresh_camera_devices(self):
+        if self.camera_scan_stop.is_set():
+            return
+        if not self.camera_scan_in_progress:
+            self.camera_scan_in_progress = True
+            threading.Thread(
+                target=self._scan_camera_devices,
+                name="camera-device-scan",
+                daemon=True,
+            ).start()
+        self.root.after(3000, self.refresh_camera_devices)
+
+    def _scan_camera_devices(self):
+        try:
+            self.camera_scan_results.put((enumerate_camera_devices(), None))
+        except Exception as exc:
+            self.camera_scan_results.put((None, str(exc)))
+
+    def _poll_camera_device_scan(self):
+        try:
+            devices, error = self.camera_scan_results.get_nowait()
+        except queue.Empty:
+            return
+        self.camera_scan_in_progress = False
+        if error is not None:
+            if error != self.camera_last_scan_error:
+                logging.getLogger("mimicmap.camera").warning(
+                    "Не удалось обновить список камер: %s", error
+                )
+                self.camera_last_scan_error = error
+            self.camera_scan_status.set(f"Ошибка поиска камер: {error}")
+            return
+        self.camera_last_scan_error = None
+
+        try:
+            selected_index = int(self.camera.get())
+        except ValueError:
+            selected_index = None
+        choices = camera_choice_labels(devices, selected_index)
+        self.camera_choices = choices
+        self.camera_selector.configure(values=tuple(choices))
+        selected_label = next(
+            (label for label, index in choices.items() if index == selected_index),
+            next(iter(choices)),
+        )
+        self.camera_label.set(selected_label)
+        if devices:
+            self.camera_scan_status.set(
+                f"Обновлено · устройств: {len(devices)}"
+            )
+        else:
+            self.camera_scan_status.set("Камеры не найдены")
+
+    def select_camera_device(self, _event=None):
+        camera_index = self.camera_choices.get(self.camera_label.get())
+        if camera_index is not None:
+            self.camera.set(str(camera_index))
 
     def choose_openseeface_dir(self):
         path = filedialog.askdirectory(title="Выбери папку OpenSeeFace с facetracker.py")
@@ -609,18 +1175,180 @@ class Launcher:
             self.openseeface_python.set(path)
 
     def update_sensitivity(self, name, value):
-        level = max(0, min(100, round(float(value))))
+        maximum = {
+            "brow_deadzone": 30,
+            "brow_smoothing": 90,
+            "brow_left_gain": 300,
+            "brow_right_gain": 300,
+            "tongue_threshold": 95,
+            "tongue_min_duration": 3000,
+        }.get(name, 100)
+        level = max(0, min(maximum, round(float(value))))
         with self.sensitivity_lock:
             self.sensitivities[name] = level
         self.sensitivity_labels[name].set(str(level))
+        if name in ("tongue_threshold", "tongue_min_duration"):
+            self.apply_tongue_settings()
 
     def reset_sensitivities(self):
+        defaults = {
+            "blink": 50,
+            "eye_open": 50,
+            "mouth_open": 50,
+            "smile": 50,
+            "brows": 50,
+            "brow_deadzone": 12,
+            "brow_smoothing": 65,
+            "brow_left_gain": 100,
+            "brow_right_gain": 100,
+            "tongue_threshold": 62,
+            "tongue_min_duration": 1000,
+        }
         with self.sensitivity_lock:
-            for name in self.sensitivities:
-                self.sensitivities[name] = 50
+            self.sensitivities.update(defaults)
         for name, variable in self.sensitivity_vars.items():
-            variable.set(50)
-            self.sensitivity_labels[name].set("50")
+            value = defaults[name]
+            variable.set(value)
+            self.sensitivity_labels[name].set(str(value))
+
+    def open_brow_settings(self):
+        if self.brow_settings_window is not None:
+            self.brow_settings_window.lift()
+            return
+
+        window = tk.Toplevel(self.root)
+        window.configure(background=COLORS["background"])
+        self.brow_settings_window = window
+        window.title("Брови")
+        window.geometry("560x440")
+        window.transient(self.root)
+        window.protocol("WM_DELETE_WINDOW", self.close_brow_settings)
+
+        container = ttk.Frame(window, padding=14)
+        container.pack(fill="both", expand=True)
+        ttk.Button(
+            container,
+            text="Сбросить брови",
+            style="Secondary.TButton",
+            command=self.reset_brow_sensitivities,
+        ).pack(anchor="e", pady=(0, 8))
+
+        rows = ttk.Frame(container)
+        rows.pack(fill="both", expand=True)
+        rows.columnconfigure(1, weight=1)
+        slider_names = (
+            ("brows", "Чувствительность движения бровей", 100),
+            ("brow_deadzone", "Мёртвая зона бровей (%)", 30),
+            ("brow_smoothing", "Сглаживание бровей (%)", 90),
+            ("brow_left_gain", "Чувствительность левой брови (%)", 300),
+            ("brow_right_gain", "Чувствительность правой брови (%)", 300),
+        )
+        for row, (key, label, maximum) in enumerate(slider_names):
+            ttk.Label(rows, text=label).grid(
+                row=row, column=0, sticky="w", padx=(0, 14), pady=8
+            )
+            value = tk.DoubleVar(value=self.sensitivities[key])
+            self.sensitivity_vars[key] = value
+            ttk.Scale(
+                rows,
+                from_=0,
+                to=maximum,
+                variable=value,
+                command=lambda level, name=key: self.update_sensitivity(name, level),
+            ).grid(row=row, column=1, sticky="ew", pady=8)
+            label_value = tk.StringVar(value=str(self.sensitivities[key]))
+            self.sensitivity_labels[key] = label_value
+            ttk.Label(rows, textvariable=label_value, width=4).grid(
+                row=row, column=2, sticky="e", padx=(8, 0)
+            )
+
+    def reset_brow_sensitivities(self):
+        defaults = {
+            "brows": 50,
+            "brow_deadzone": 12,
+            "brow_smoothing": 65,
+            "brow_left_gain": 100,
+            "brow_right_gain": 100,
+        }
+        with self.sensitivity_lock:
+            self.sensitivities.update(defaults)
+        for name, value in defaults.items():
+            if name in self.sensitivity_vars:
+                self.sensitivity_vars[name].set(value)
+                self.sensitivity_labels[name].set(str(value))
+
+    def close_brow_settings(self):
+        if self.brow_settings_window is not None:
+            self.brow_settings_window.destroy()
+            self.brow_settings_window = None
+        for name in (
+            "brows",
+            "brow_deadzone",
+            "brow_smoothing",
+            "brow_left_gain",
+            "brow_right_gain",
+        ):
+            self.sensitivity_vars.pop(name, None)
+            self.sensitivity_labels.pop(name, None)
+
+    def open_tongue_settings(self):
+        if self.tongue_settings_window is not None:
+            self.tongue_settings_window.lift()
+            return
+
+        window = tk.Toplevel(self.root)
+        window.configure(background=COLORS["background"])
+        self.tongue_settings_window = window
+        window.title("Язык")
+        window.geometry("560x230")
+        window.transient(self.root)
+        window.protocol("WM_DELETE_WINDOW", self.close_tongue_settings)
+
+        container = ttk.Frame(window, padding=14)
+        container.pack(fill="both", expand=True)
+        rows = (
+            ("tongue_threshold", "Порог уверенности (%)", 95),
+            ("tongue_min_duration", "Минимальная длительность сигнала (мс)", 3000),
+        )
+        for row, (key, label, maximum) in enumerate(rows):
+            ttk.Label(container, text=label).grid(
+                row=row, column=0, sticky="w", padx=(0, 14), pady=12
+            )
+            value = tk.DoubleVar(value=self.sensitivities[key])
+            self.sensitivity_vars[key] = value
+            ttk.Scale(
+                container,
+                from_=0,
+                to=maximum,
+                variable=value,
+                command=lambda level, name=key: self.update_sensitivity(name, level),
+            ).grid(row=row, column=1, sticky="ew", pady=12)
+            label_value = tk.StringVar(value=str(self.sensitivities[key]))
+            self.sensitivity_labels[key] = label_value
+            ttk.Label(container, textvariable=label_value, width=6).grid(
+                row=row, column=2, sticky="e", padx=(8, 0)
+            )
+        container.columnconfigure(1, weight=1)
+
+    def close_tongue_settings(self):
+        if self.tongue_settings_window is not None:
+            self.tongue_settings_window.destroy()
+            self.tongue_settings_window = None
+        for name in ("tongue_threshold", "tongue_min_duration"):
+            self.sensitivity_vars.pop(name, None)
+            self.sensitivity_labels.pop(name, None)
+
+    def apply_tongue_settings(self):
+        threshold = self.sensitivities["tongue_threshold"] / 100.0
+        minimum_duration = self.sensitivities["tongue_min_duration"] / 1000.0
+        source = getattr(self, "source_instance", None)
+        primary = getattr(source, "primary", source)
+        tracker = getattr(primary, "_tongue_tracker", None)
+        if tracker is not None:
+            tracker.configure(
+                threshold=threshold,
+                minimum_duration=minimum_duration,
+            )
 
     def update_parameter_sensitivity(self, name, value):
         level = max(0, min(100, round(float(value))))
@@ -1478,17 +2206,24 @@ class Launcher:
         with self.parameter_values_lock:
             self.latest_parameter_values = dict(values)
 
+    def update_tracking_log_mode(self):
+        with self.sensitivity_lock:
+            self.tracking_log_mode = (
+                "full" if self.full_tracking_log.get() else "errors"
+            )
+        self.persist_settings()
+
     def persist_settings(self):
         with self.sensitivity_lock:
             sensitivities = dict(self.sensitivities)
             parameter_sensitivities = dict(self.parameter_sensitivities)
             custom_parameters = [dict(item) for item in self.custom_parameters]
+            tracking_log_mode = self.tracking_log_mode
         settings = {
             "source": self.source.get(),
             "camera": self.camera.get(),
             "vts_port": self.vts_port.get(),
             "fps": self.fps.get(),
-            "model": self.model.get(),
             "openseeface_dir": self.openseeface_dir.get(),
             "openseeface_python": self.openseeface_python.get(),
             "preview": self.preview.get(),
@@ -1496,6 +2231,7 @@ class Launcher:
             "parameter_sensitivities": parameter_sensitivities,
             "custom_parameters": custom_parameters,
             "known_live2d_parameter_ids": list(self.known_vts_parameter_ids),
+            "tracking_log_mode": tracking_log_mode,
         }
         try:
             save_settings(settings)
@@ -1535,35 +2271,54 @@ class Launcher:
 
         try:
             if self.source.get() == "hybrid":
-                openseeface_dir = Path(self.openseeface_dir.get().strip()).expanduser()
-                if not (openseeface_dir / "facetracker.py").is_file():
-                    self.status.configure(
-                        text="Укажи папку OpenSeeFace, где лежит facetracker.py"
-                    )
-                    return
-                python_path = self.openseeface_python.get().strip() or None
-                if python_path:
-                    python_path = Path(python_path).expanduser()
-                    if not python_path.is_file():
-                        self.status.configure(text="Не найден указанный Python OpenSeeFace")
+                if getattr(sys, "frozen", False):
+                    openseeface_dir = None
+                    python_path = None
+                else:
+                    openseeface_dir = Path(
+                        self.openseeface_dir.get().strip()
+                    ).expanduser()
+                    if not (openseeface_dir / "facetracker.py").is_file():
+                        self.status.configure(
+                            text="Укажи папку OpenSeeFace, где лежит facetracker.py"
+                        )
                         return
-                    python_path = str(python_path.resolve())
+                    python_path = self.openseeface_python.get().strip() or None
+                    if python_path:
+                        python_path = Path(python_path).expanduser()
+                        if not python_path.is_file():
+                            self.status.configure(
+                                text="Не найден указанный Python OpenSeeFace"
+                            )
+                            return
+                        python_path = str(python_path.resolve())
                 self.source_instance = HybridFusionSource(
                     camera=camera,
                     openseeface_dir=openseeface_dir,
                     openseeface_python=python_path,
-                    pc_tracker_model=self.model.get(),
+                    tongue_threshold=self.sensitivities["tongue_threshold"] / 100.0,
+                    tongue_min_duration=self.sensitivities["tongue_min_duration"] / 1000.0,
                 )
             else:
-                self.source_instance = PcTrackerSource(
+                self.source_instance = MediaPipeSource(
                     camera=camera,
-                    model_path=self.model.get(),
+                    tongue_threshold=self.sensitivities["tongue_threshold"] / 100.0,
+                    tongue_min_duration=self.sensitivities["tongue_min_duration"] / 1000.0,
                 )
         except (ImportError, OSError, RuntimeError, ValueError) as exc:
-            self.status.configure(text=f"Ошибка запуска источника: {exc}")
+            self.status.configure(
+                text=f"●  ОШИБКА ЗАПУСКА ИСТОЧНИКА: {exc}",
+                style="StatusError.TLabel",
+            )
             return
 
         self.stop_event.clear()
+        self.tracking_started_at = time.monotonic()
+        self.osf_last_online_at = None
+        self.last_calibration_percent = None
+        with self.tracker_status_lock:
+            self.tracker_status_signature = None
+            self.tracker_status_state = "starting"
         self.worker = threading.Thread(
             target=self.run_tracker,
             args=(vts_port, fps),
@@ -1575,7 +2330,12 @@ class Launcher:
         self.start_button.configure(state="disabled")
         self.stop_button.configure(state="normal")
         self.source_selector.configure(state="disabled")
-        self.calibrate_button.configure(state="normal")
+        self.camera_selector.configure(state="disabled")
+        if self.calibrate_button is not None:
+            if self.calibrate_button is not None:
+                self.calibrate_button.configure(
+                    state="normal" if self.source.get() == "hybrid" else "disabled"
+                )
         self.set_custom_parameter_structure_enabled(False)
         self.persist_settings()
 
@@ -1586,24 +2346,41 @@ class Launcher:
         self.worker.join(timeout=2)
         self.worker = None
         self.status.configure(text="●  ОСТАНОВЛЕНО", style="Status.TLabel")
+        with self.tracker_status_lock:
+            self.tracker_status_signature = None
+            self.tracker_status_state = "stopped"
+            self.tracker_status_message = "●  ОСТАНОВЛЕНО"
+            self.tracker_status_style = "Status.TLabel"
         self.start_button.configure(state="normal")
         self.stop_button.configure(state="disabled")
         self.source_selector.configure(state="readonly")
-        self.calibrate_button.configure(state="disabled")
+        self.camera_selector.configure(state="readonly")
+        if self.calibrate_button is not None:
+            self.calibrate_button.configure(state="disabled")
         self.set_custom_parameter_structure_enabled(True)
         if hasattr(self, "source_instance"):
             self.source_instance.close()
 
     def calibrate(self):
+        if self.source.get() != "hybrid":
+            if self.fusion_calibration_hint is not None:
+                self.fusion_calibration_hint.set(
+                    "Калибровка потоков доступна при запуске режима Hybrid."
+                )
+            return
         if hasattr(self, "source_instance"):
             self.source_instance.reset_calibration()
+            if self.fusion_calibration_hint is not None:
+                self.fusion_calibration_hint.set(
+                    "Смотри прямо, рот закрыт, щёки расслаблены; затем плавно двигай головой и взглядом."
+                )
             self.status.configure(
-                text="●  КАЛИБРОВКА — смотри прямо, лицо расслаблено",
+                text="●  КАЛИБРОВКА — смотри в центр, рот закрыт; затем двигай головой и взглядом",
                 style="StatusCalibrating.TLabel",
             )
 
     def run_tracker(self, vts_port, fps):
-        async def tracker():
+        async def tracker(tracking_logger):
             engine = Engine.from_file(ROOT / "profile.json")
             vts = VTSClient(f"ws://127.0.0.1:{vts_port}")
             await vts.connect(retries=30, retry_delay=1.0)
@@ -1638,12 +2415,27 @@ class Launcher:
             voice = VoiceTracker()
             voice.start()
             voice_engine = Engine.from_file(ROOT / "profile.json")
+            face_missing_since = None
+            face_missing_logged = False
+            last_source_error = None
+            frame_index = 0
             try:
                 while not self.stop_event.is_set():
+                    frame_index += 1
                     with self.sensitivity_lock:
+                        sensitivities = dict(self.sensitivities)
                         parameter_sensitivities = dict(self.parameter_sensitivities)
+                        tracking_log_mode = self.tracking_log_mode
+                    if hasattr(self.source_instance, "set_brow_filter_settings"):
+                        self.source_instance.set_brow_filter_settings(
+                            sensitivities["brow_deadzone"] / 100.0,
+                            sensitivities["brow_smoothing"] / 100.0,
+                            sensitivities["brow_right_gain"] / 100.0,
+                            sensitivities["brow_left_gain"] / 100.0,
+                        )
+                    voice_signals = voice.read()
                     voice_values = voice_engine.run(
-                        voice.read(),
+                        voice_signals,
                         parameter_sensitivities=parameter_sensitivities,
                     )
                     voice_outputs = {
@@ -1652,9 +2444,38 @@ class Launcher:
                         if name in voice_values
                     }
                     values = self.source_instance.read()
+                    flow_metrics = getattr(
+                        self.source_instance, "flow_metrics", None
+                    )
+                    if flow_metrics is None:
+                        flow_metrics = {
+                            "mode": "single",
+                            "calibration": {},
+                        }
+                    self.update_fusion_flow_metrics(flow_metrics)
+                    source_error = (
+                        values.get("hybrid_openseeface_error")
+                        if values else None
+                    )
+                    if source_error:
+                        if source_error != last_source_error:
+                            logging.getLogger("mimicmap.tracker").error(
+                                "Ошибка OpenSeeFace: %s", source_error
+                            )
+                            if tracking_log_mode == "errors":
+                                log_tracking_frame(tracking_logger, {
+                                    "timestamp": time.time(),
+                                    "event": "source_error",
+                                    "frame": frame_index,
+                                    "source": type(self.source_instance).__name__,
+                                    "message": source_error,
+                                    "signals": values,
+                                })
+                    last_source_error = source_error or None
                     if values:
+                        face_missing_since = None
+                        face_missing_logged = False
                         with self.sensitivity_lock:
-                            sensitivities = dict(self.sensitivities)
                             custom_parameters = [
                                 dict(item) for item in self.custom_parameters
                             ]
@@ -1668,14 +2489,66 @@ class Launcher:
                         )
                         outputs.update(voice_outputs)
                         outputs = self.apply_parameter_test_overrides(outputs)
+                        if tracking_log_mode == "full":
+                            log_tracking_frame(tracking_logger, {
+                                "timestamp": time.time(),
+                                "frame": frame_index,
+                                "source": type(self.source_instance).__name__,
+                                "fps": fps,
+                                "face_found": True,
+                                "signals": values,
+                                "voice_signals": voice_signals,
+                                "voice_outputs": voice_outputs,
+                                "sensitivities": sensitivities,
+                                "parameter_sensitivities": parameter_sensitivities,
+                                "outputs": outputs,
+                            })
                         await vts.inject(outputs, face_found=True)
                         self.store_parameter_values(outputs)
                         self.push_preview(values, outputs)
                     else:
+                        if face_missing_since is None:
+                            face_missing_since = time.monotonic()
+                        else:
+                            missing_duration = time.monotonic() - face_missing_since
+                            if missing_duration >= 1.0:
+                                self.queue_tracker_status(
+                                    "face-missing",
+                                    "●  ЛИЦО НЕ ОБНАРУЖЕНО — проверь камеру и освещение",
+                                    "StatusWarning.TLabel",
+                                )
+                                if not face_missing_logged:
+                                    logging.getLogger("mimicmap.tracker").warning(
+                                        "Лицо не обнаружено более секунды"
+                                    )
+                                    if tracking_log_mode == "errors":
+                                        log_tracking_frame(tracking_logger, {
+                                            "timestamp": time.time(),
+                                            "event": "face_missing",
+                                            "frame": frame_index,
+                                            "source": type(self.source_instance).__name__,
+                                            "duration_seconds": missing_duration,
+                                            "voice_signals": voice_signals,
+                                        })
+                                    face_missing_logged = True
                         reset_outputs = dict(voice_outputs)
                         with self.sensitivity_lock:
                             reset_outputs.update({
                                 item["id"]: 0.0 for item in self.custom_parameters
+                            })
+                        if tracking_log_mode == "full":
+                            log_tracking_frame(tracking_logger, {
+                                "timestamp": time.time(),
+                                "frame": frame_index,
+                                "source": type(self.source_instance).__name__,
+                                "fps": fps,
+                                "face_found": False,
+                                "signals": values or {},
+                                "voice_signals": voice_signals,
+                                "voice_outputs": voice_outputs,
+                                "sensitivities": sensitivities,
+                                "parameter_sensitivities": parameter_sensitivities,
+                                "outputs": reset_outputs,
                             })
                         await vts.inject(reset_outputs, face_found=False)
                         self.store_parameter_values(reset_outputs)
@@ -1694,7 +2567,8 @@ class Launcher:
                 voice.close()
 
         try:
-            asyncio.run(tracker())
+            tracking_logger = configure_tracking_logging()
+            asyncio.run(tracker(tracking_logger))
         except Exception as exc:
             if not self.stop_event.is_set():
                 logging.getLogger("mimicmap.tracker").exception(
@@ -1711,35 +2585,229 @@ class Launcher:
             text=f"●  ОШИБКА: {message}",
             style="StatusError.TLabel",
         )
+        with self.tracker_status_lock:
+            self.tracker_status_signature = None
+            self.tracker_status_state = "error"
+            self.tracker_status_message = f"●  ОШИБКА: {message}"
+            self.tracker_status_style = "StatusError.TLabel"
         self.start_button.configure(state="normal")
         self.stop_button.configure(state="disabled")
         self.source_selector.configure(state="readonly")
-        self.calibrate_button.configure(state="disabled")
+        self.camera_selector.configure(state="readonly")
+        if self.calibrate_button is not None:
+            self.calibrate_button.configure(state="disabled")
         self.set_custom_parameter_structure_enabled(True)
 
+    def queue_tracker_status(self, state, message, style):
+        signature = (state, message, style)
+        with self.tracker_status_lock:
+            if signature == self.tracker_status_signature:
+                return
+            self.tracker_status_signature = signature
+            self.tracker_status_state = state
+            self.tracker_status_message = message
+            self.tracker_status_style = style
+        self.ui_callbacks.put(
+            lambda status_signature=signature:
+                self.apply_tracker_status(status_signature)
+        )
+
+    def apply_tracker_status(self, signature):
+        with self.tracker_status_lock:
+            if signature != self.tracker_status_signature:
+                return
+            message = self.tracker_status_message
+            style = self.tracker_status_style
+        if not self.stop_event.is_set():
+            self.status.configure(text=message, style=style)
+
+    def update_tracker_health(self, values):
+        if "hybrid_openseeface_online" not in values:
+            state = "healthy"
+            message = "●  ТРЕКИНГ АКТИВЕН"
+            style = "StatusLive.TLabel"
+        elif values.get("hybrid_openseeface_error"):
+            state = "osf-error"
+            message = (
+                "●  OpenSeeFace ОШИБКА — брови: MediaPipe; "
+                "останови/запусти трекинг, см. openseeface.log"
+            )
+            style = "StatusError.TLabel"
+        elif values.get("hybrid_brows_openseeface"):
+            self.osf_last_online_at = time.monotonic()
+            state = "healthy"
+            message = "●  ТРЕКИНГ АКТИВЕН · брови: OpenSeeFace"
+            style = "StatusLive.TLabel"
+        elif values.get("hybrid_openseeface_online"):
+            self.osf_last_online_at = time.monotonic()
+            state = "osf-low-confidence"
+            message = (
+                "●  OpenSeeFace — брови: MediaPipe (резерв)"
+            )
+            style = "StatusWarning.TLabel"
+        else:
+            reference_time = self.osf_last_online_at or self.tracking_started_at
+            timed_out = (
+                reference_time is not None
+                and time.monotonic() - reference_time >= 2.0
+            )
+            if timed_out:
+                state = "osf-offline"
+                message = (
+                    "●  OpenSeeFace НЕ ОТВЕЧАЕТ — брови: MediaPipe; "
+                    "перезапусти трекинг, см. openseeface.log"
+                )
+                style = "StatusError.TLabel"
+            else:
+                state = "osf-starting"
+                message = "●  OpenSeeFace запускается — брови: MediaPipe"
+                style = "StatusWarning.TLabel"
+        self.queue_tracker_status(state, message, style)
+        return state
+
+    def show_calibration_status(self, percent):
+        with self.tracker_status_lock:
+            if self.tracker_status_state != "healthy":
+                return
+        if not self.stop_event.is_set():
+            self.status.configure(
+                text=f"●  КАЛИБРОВКА ЩЁК: {percent}%",
+                style="StatusCalibrating.TLabel",
+            )
+
+    def restore_tracker_status(self):
+        with self.tracker_status_lock:
+            if self.tracker_status_state != "healthy":
+                return
+            message = self.tracker_status_message
+            style = self.tracker_status_style
+        if (
+            not self.stop_event.is_set()
+            and self.status.cget("text").startswith("●  КАЛИБРОВКА ЩЁК")
+        ):
+            self.status.configure(text=message, style=style)
+
     def push_preview(self, values, outputs):
+        health_state = self.update_tracker_health(values)
         progress = getattr(self.source_instance, "calibration_progress", 1.0)
         if progress < 1.0:
-            self.root.after(
-                0,
-                lambda: self.status.configure(
-                    text=f"Калибровка щёк: {int(progress * 100)}%"
-                ),
-            )
-        elif self.status.cget("text").startswith("Калибровка щёк"):
-            self.root.after(0, lambda: self.status.configure(text="Работает"))
-        if not self.preview.get():
-            return
-        frame = getattr(self.source_instance, "frame", None)
-        landmarks = getattr(self.source_instance, "landmarks", None)
-        if frame is None:
+            percent = int(progress * 100)
+            if health_state == "healthy" and percent != self.last_calibration_percent:
+                self.last_calibration_percent = percent
+                self.ui_callbacks.put(
+                    lambda value=percent: self.show_calibration_status(value)
+                )
+        elif self.last_calibration_percent is not None:
+            self.last_calibration_percent = None
+            self.ui_callbacks.put(self.restore_tracker_status)
+        if not self.preview.get() and not self.diagnostics_open:
             return
         try:
-            self.frames.put_nowait((frame.copy(), landmarks, values, outputs))
+            self.preview_updates.put_nowait((values.copy(), outputs.copy()))
         except queue.Full:
             pass
 
+    def _draw_preview_metrics(self, values=None, outputs=None, canvas=None):
+        if canvas is None:
+            canvas = self.canvas
+        canvas.delete("all")
+        canvas.create_text(
+            22, 20,
+            anchor="nw",
+            text="ДИАГНОСТИКА ТРЕКИНГА",
+            fill=COLORS["accent"],
+            font=("Segoe UI", 13, "bold"),
+        )
+        canvas.create_text(
+            22, 48,
+            anchor="nw",
+            text="Видео с камеры скрыто — отображаются только параметры",
+            fill=COLORS["muted"],
+            font=("Segoe UI", 10),
+        )
+        canvas.create_line(
+            22, 76, 618, 76, fill=COLORS["border"], width=1
+        )
+
+        if values is None or outputs is None:
+            rows = ["Ожидание данных трекинга…"]
+        else:
+            tongue_source = (
+                "Mouth ROI" if values.get("tongueTrackerLoaded", 0.0) else "offline"
+            )
+            rows = [
+                f"Cheek input: {values.get('cheekPuff', 0.0):.2f}"
+                f"  → MM_CheekPuff: {outputs.get('MM_CheekPuff', 0.0):.2f}",
+                f"Tongue: {tongue_source}"
+                f" {values.get('tongueOut', 0.0):.0f}"
+                f" (score={values.get('tongueConfidence', 0.0):.2f})",
+                f"Jaw open: {values.get('jawOpen', 0.0):.2f}"
+                f"  →  MouthOpen: {outputs.get('MouthOpen', 0.0):.2f}",
+            ]
+            if "hybrid_openseeface_online" in values:
+                if values.get("hybrid_brows_openseeface"):
+                    rows.append(
+                        f"Brows: OpenSeeFace raw L {values['osf_brow_left_raw']:+.2f}"
+                        f" / R {values['osf_brow_right_raw']:+.2f}"
+                        f" → filtered L {values['osf_brow_left']:+.2f}"
+                        f" / R {values['osf_brow_right']:+.2f}"
+                    )
+                else:
+                    rows.append(
+                        f"Brows: MediaPipe → BrowLeftY {outputs.get('BrowLeftY', 0.5):.2f}"
+                        f" / BrowRightY {outputs.get('BrowRightY', 0.5):.2f}"
+                    )
+                error = values.get("hybrid_openseeface_error")
+                if error:
+                    rows.append(f"OpenSeeFace error: {error[:75]}")
+                else:
+                    rows.extend((
+                        f"OpenSeeFace: "
+                        f"{'online' if values['hybrid_openseeface_online'] else 'waiting'}"
+                        f"     Confidence: "
+                        f"{values.get('hybrid_openseeface_confidence', 0.0):.2f}"
+                        f"     Lag: {values.get('fusion_osf_latency_ms', 0.0):.0f} ms",
+                        "Fusion verified yaw/pitch/roll/gaze X/Y: "
+                        f"{int(values.get('fusion_verified_yaw', 0.0))}/"
+                        f"{int(values.get('fusion_verified_pitch', 0.0))}/"
+                        f"{int(values.get('fusion_verified_roll', 0.0))}/"
+                        f"{int(values.get('fusion_verified_gaze', 0.0))}/"
+                        f"{int(values.get('fusion_verified_gaze_y', 0.0))}",
+                        f"Head Y/P/R: {values.get('headYaw', 0.0):.1f}/"
+                        f"{values.get('headPitch', 0.0):.1f}/"
+                        f"{values.get('headRoll', 0.0):.1f}°"
+                        f"     Gaze X/Y: {values.get('gazeX', 0.0):.2f}/"
+                        f"{values.get('gazeY', 0.0):.2f}",
+                        f"OSF pupil X/Y: {values.get('openseeface_gaze_x', 0.0):.2f}/"
+                        f"{values.get('openseeface_gaze_y', 0.0):.2f}"
+                        f"  quality: {values.get('openseeface_gaze_quality', 0.0):.2f}"
+                        f"  Fusion: "
+                        f"{'active' if values.get('fusion_osf_gaze_active_x') else 'calibrating'}/"
+                        f"{'active' if values.get('fusion_osf_gaze_active_y') else 'calibrating'}",
+                    ))
+                    geo_jaw = values.get("geometryJawOpen")
+                    geo_cheek = values.get("geometryCheekPuff")
+                    geometry = (
+                        f"{geo_jaw:.2f}/{geo_cheek:.2f}"
+                        if geo_jaw is not None and geo_cheek is not None
+                        else "calibrating"
+                    )
+                    rows.append(
+                        f"Geometry jaw/cheek: {geometry}"
+                    )
+
+        for index, row in enumerate(rows):
+            canvas.create_text(
+                24,
+                96 + index * 30,
+                anchor="nw",
+                text=row,
+                fill=COLORS["text"],
+                font=("Consolas", 10),
+            )
+
     def update_preview(self):
+        self._poll_camera_device_scan()
         while True:
             try:
                 callback = self.ui_callbacks.get_nowait()
@@ -1748,98 +2816,26 @@ class Launcher:
             callback()
 
         try:
-            frame, landmarks, values, outputs = self.frames.get_nowait()
+            values, outputs = self.preview_updates.get_nowait()
         except queue.Empty:
             self.root.after(30, self.update_preview)
             return
 
-        frame = cv2.resize(frame, (640, 360))
-        if landmarks:
-            height, width = frame.shape[:2]
-            for x, y, _ in landmarks:
-                cv2.circle(frame, (int(x * width), int(y * height)), 1, (0, 255, 0), -1)
-
-        cheek = values.get("cheekPuff", 0.0)
-        tongue = values.get("tongueOut", 0.0)
-        cv2.putText(
-            frame,
-            f"Cheek: {cheek:.2f}  Tongue: {tongue:.2f}",
-            (10, 30),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.7,
-            (255, 255, 255),
-            2,
-        )
-        cv2.putText(
-            frame,
-            f"jawOpen {values.get('jawOpen', 0.0):.2f} -> MouthOpen {outputs.get('MouthOpen', 0.0):.2f}",
-            (10, 55),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.6,
-            (255, 255, 255),
-            2,
-        )
-        if "hybrid_openseeface_online" in values:
-            if values.get("hybrid_openseeface_error"):
-                message = values["hybrid_openseeface_error"][:75]
-                cv2.putText(
-                    frame, f"OpenSeeFace error: {message}", (10, 80),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 0, 255), 1,
-                )
-            else:
-                cv2.putText(
-                    frame,
-                    f"OpenSeeFace: {'online' if values['hybrid_openseeface_online'] else 'waiting'} "
-                    f"conf {values.get('hybrid_openseeface_confidence', 0.0):.2f} "
-                    f"lag {values.get('fusion_osf_latency_ms', 0.0):.0f}ms",
-                    (10, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 220, 255), 1,
-                )
-                cv2.putText(
-                    frame,
-                    f"Fusion verified yaw/pitch/roll/gaze: "
-                    f"{int(values.get('fusion_verified_yaw', 0.0))}/"
-                    f"{int(values.get('fusion_verified_pitch', 0.0))}/"
-                    f"{int(values.get('fusion_verified_roll', 0.0))}/"
-                    f"{int(values.get('fusion_verified_gaze', 0.0))}",
-                    (10, 100), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 220, 255), 1,
-                )
-                cv2.putText(
-                    frame,
-                    f"Head Y/P/R: {values.get('headYaw', 0.0):.1f}/"
-                    f"{values.get('headPitch', 0.0):.1f}/"
-                    f"{values.get('headRoll', 0.0):.1f} deg",
-                    (10, 122), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 255, 160), 1,
-                )
-                cv2.putText(
-                    frame,
-                    f"Fused gaze X/Y: {values.get('gazeX', 0.0):.2f}/"
-                    f"{values.get('gazeY', 0.0):.2f}",
-                    (10, 144), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 255, 160), 1,
-                )
-                geo_jaw = values.get("geometryJawOpen")
-                geo_cheek = values.get("geometryCheekPuff")
-                geometry_text = (
-                    f"{geo_jaw:.2f}/{geo_cheek:.2f}"
-                    if geo_jaw is not None and geo_cheek is not None
-                    else "calibrating"
-                )
-                cv2.putText(
-                    frame,
-                    f"Geometry jaw/cheek: {geometry_text} | ML cheek: "
-                    f"{values.get('pcTrackerCheekPuff', 0.0):.2f}",
-                    (10, 166), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (0, 255, 160), 1,
-                )
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        image = ImageTk.PhotoImage(Image.fromarray(rgb))
-        self.canvas.delete("all")
-        self.canvas.create_image(0, 0, anchor="nw", image=image)
-        self.canvas.image = image
+        self.latest_preview = (values.copy(), outputs.copy())
+        self._draw_preview_metrics(values, outputs)
+        if self.diagnostics_canvas is not None:
+            self._draw_preview_metrics(
+                values, outputs, canvas=self.diagnostics_canvas
+            )
         self.root.after(30, self.update_preview)
 
     def close(self):
+        self.camera_scan_stop.set()
         self.persist_settings()
         self.close_parameter_test()
         self.stop()
+        self.close_diagnostics()
+        self.close_fusion_flow()
         self.root.destroy()
 
     def run(self):

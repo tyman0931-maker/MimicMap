@@ -3,16 +3,16 @@ import asyncio
 import json
 import os
 import threading
+import time
 import urllib.request
-from pathlib import Path
 
 from .headzero import HeadZero
-from .runtime_paths import resource_path, user_data_dir
+from .runtime_paths import app_resource_dir, user_data_dir
+from .tongue_tracker import MouthColorTongueTracker
 
 MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/face_landmarker/"
              "face_landmarker/float16/1/face_landmarker.task")
-MODEL_PATH = resource_path("mimicmap/face_landmarker.task")
-TONGUE_POSE_LIMIT = 15.0
+MODEL_PATH = app_resource_dir() / "face_landmarker.task"
 BLENDSHAPE_NAMES = (
     "_neutral",
     "browDownLeft", "browDownRight", "browInnerUp",
@@ -94,50 +94,10 @@ def _landmark_mouth_open_score(landmarks, baseline):
     return max(0.0, min(1.0, score))
 
 
-def _tongue_pose_is_front_facing(values):
-    return (
-        abs(values.get("headYaw", 0.0)) < TONGUE_POSE_LIMIT
-        and abs(values.get("headPitch", 0.0)) < TONGUE_POSE_LIMIT
-    )
-
-
-def _landmark_features(landmarks):
-    import numpy as np
-
-    points = np.asarray(landmarks, dtype=np.float32)
-    points -= points[1]
-    scale = np.linalg.norm(points[33] - points[263]) + 1e-6
-    return (points / scale).flatten()
-
-
-def _blendshape_vector(values):
-    import numpy as np
-
-    return np.asarray([values.get(k, 0.0) for k in BLENDSHAPE_NAMES], dtype=np.float32)
-
-
-def _mouth_crop(frame, landmarks, size=32):
-    import cv2
-
-    mouth = [61, 291, 0, 17, 13, 14, 78, 308, 81, 178, 311, 402]
-    height, width = frame.shape[:2]
-    xs = [landmarks[i][0] * width for i in mouth]
-    ys = [landmarks[i][1] * height for i in mouth]
-    x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
-    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2 + (y1 - y0) * 0.3
-    half = max(x1 - x0, y1 - y0) * 0.8
-    xa, xb = int(max(0, cx - half)), int(min(width, cx + half))
-    ya, yb = int(max(0, cy - half)), int(min(height, cy + half))
-    crop = frame[ya:yb, xa:xb]
-    if crop.size == 0:
-        return None
-    return cv2.resize(crop, (size, size), interpolation=cv2.INTER_AREA)
-
-
 class MediaPipeSource:
     """Веб-камера ПК -> 52 ARKit-совместимых blendshape'а + углы головы."""
 
-    def __init__(self, camera=0):
+    def __init__(self, camera=0, tongue_threshold=0.62, tongue_min_duration=1.0):
         import cv2
         import mediapipe as mp
         from mediapipe.tasks import python as mp_python
@@ -161,6 +121,7 @@ class MediaPipeSource:
         backend = cv2.CAP_DSHOW if os.name == "nt" else cv2.CAP_ANY
         self._cap = cv2.VideoCapture(camera, backend)
         self._t = 0
+        self.inference_ms = None
         self.frame = None        # последний кадр (для окна предпросмотра)
         self.landmarks = None    # точки лица [(x, y), ...] в долях 0..1
         self._cheek_calibration = []
@@ -170,6 +131,11 @@ class MediaPipeSource:
         self._mouth_calibration = []
         self._mouth_closed_baseline = None
         self.head_zero = HeadZero(("headYaw", "headPitch", "headRoll"))
+        self._tongue_tracker = MouthColorTongueTracker(
+            threshold=tongue_threshold,
+            minimum_duration=tongue_min_duration,
+        )
+        self.tongue_tracking_ms = None
 
     def reset_head_zero(self):
         self.head_zero.reset()
@@ -182,9 +148,32 @@ class MediaPipeSource:
         self.calibration_progress = 0.0
         self._mouth_calibration = []
         self._mouth_closed_baseline = None
+        self._tongue_tracker.reset()
+
+    @property
+    def calibration_status(self):
+        head_progress = min(
+            len(self.head_zero.samples) / self.head_zero.frames, 1.0
+        )
+        mouth_progress = min(len(self._mouth_calibration) / 30.0, 1.0)
+        return {
+            "head": {
+                "progress": head_progress,
+                "ready": self.head_zero.zero is not None,
+            },
+            "cheeks": {
+                "progress": self.calibration_progress,
+                "ready": self._cheek_baseline is not None,
+            },
+            "mouth": {
+                "progress": mouth_progress,
+                "ready": self._mouth_closed_baseline is not None,
+            },
+        }
 
     def read(self):
         import numpy as np
+        self.inference_ms = None
         ok, frame = self._cap.read()
         if not ok:
             return None
@@ -192,7 +181,9 @@ class MediaPipeSource:
         rgb = self._cv2.cvtColor(frame, self._cv2.COLOR_BGR2RGB)
         img = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=rgb)
         self._t += 33
+        inference_started = time.perf_counter()
         res = self._lm.detect_for_video(img, self._t)
+        self.inference_ms = (time.perf_counter() - inference_started) * 1000.0
         if not res.face_blendshapes:
             return None
         self.landmarks = [(p.x, p.y, p.z) for p in res.face_landmarks[0]]
@@ -241,72 +232,27 @@ class MediaPipeSource:
             )
             out["geometryCheekPuff"] = geometry_score
             out["cheekPuff"] = max(cheek_score, geometry_score)
-        return self.head_zero.apply(out)
+        out = self.head_zero.apply(out)
+        self._add_tongue_signal(out)
+        return out
 
     def close(self):
         self._cap.release()
 
-
-class PcTrackerSource(MediaPipeSource):
-    """MediaPipe tracking enhanced by the trained pc-tracker models."""
-
-    def __init__(self, camera=0, model_path=None, jaw_threshold=0.08):
-        super().__init__(camera)
-        import joblib
-
-        if model_path is None:
-            model_path = resource_path("pc-tracker/models.joblib")
-        self.model_path = Path(model_path)
-        if not self.model_path.is_file():
-            raise FileNotFoundError(
-                f"Модель pc-tracker не найдена: {self.model_path}. "
-                "Укажи --pc-tracker-model."
-            )
-        self.models = joblib.load(self.model_path)
-        self.jaw_threshold = jaw_threshold
-        self._cheek_value = 0.0
-        self._tongue_value = 0.0
-
-    def reset_calibration(self):
-        super().reset_calibration()
-        self._cheek_value = 0.0
-        self._tongue_value = 0.0
-
-    def close(self):
-        self._cap.release()
-
-    def read(self):
-        values = super().read()
-        if values is None or self.landmarks is None:
-            return values
-
-        import numpy as np
-
-        cheek_model = self.models.get("cheek")
-        if cheek_model is not None:
-            features = _landmark_features(self.landmarks)
-            features = np.concatenate([features, _blendshape_vector(values)])
-            probability = float(cheek_model.predict_proba([features])[0][1])
-            self._cheek_value = 0.6 * self._cheek_value + 0.4 * probability
-            values["cheekPuff"] = self._cheek_value
-            values["pcTrackerCheekPuff"] = self._cheek_value
-
-        tongue_model = self.models.get("tongue")
-        crop = _mouth_crop(self.frame, self.landmarks)
-        if tongue_model is not None and crop is not None:
-            features = np.concatenate([
-                crop.astype(np.float32).flatten() / 255.0,
-                _blendshape_vector(values),
-            ])
-            probability = float(tongue_model.predict_proba([features])[0][1])
-            if not _tongue_pose_is_front_facing(values):
-                self._tongue_value = 0.0
-            else:
-                if values.get("jawOpen", 0.0) < self.jaw_threshold:
-                    probability = 0.0
-                self._tongue_value = 0.6 * self._tongue_value + 0.4 * probability
-            values["tongueOut"] = self._tongue_value
-        return values
+    def _add_tongue_signal(self, values):
+        inference_started = time.perf_counter()
+        raw_score, score, active = self._tongue_tracker.update(
+            self.frame,
+            self.landmarks,
+            values.get("jawOpen", 0.0),
+        )
+        self.tongue_tracking_ms = (
+            time.perf_counter() - inference_started
+        ) * 1000.0
+        values["tongueOut"] = float(active)
+        values["tongueConfidence"] = score
+        values["tongueColorScore"] = raw_score
+        values["tongueTrackerLoaded"] = 1.0
 
 
 class UdpJsonSource:

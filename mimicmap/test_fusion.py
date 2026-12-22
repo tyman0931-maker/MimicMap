@@ -4,8 +4,12 @@ import time
 from mimicmap.fusion import (
     FusionConfig, FusionEngine, Obs, SourceProfile, CHANNELS, HEAD_CHANNELS, _default_profiles,
 )
-from mimicmap.hybrid import HybridDiagnosticSource, HybridFusionSource
-from mimicmap.eyetracker import IRIS_POINTS, blendshape_gaze, iris_gaze
+from mimicmap.hybrid import (
+    HybridDiagnosticSource,
+    HybridFusionSource,
+    _BrowSignalFilter,
+)
+from mimicmap.eyetracker import blendshape_gaze, openseeface_gaze
 from mimicmap.headzero import HeadZero
 
 DT = 1 / 30
@@ -140,9 +144,15 @@ def _fake_hybrid(swap_eyes=False, head_zero_ready=True):
     """HybridFusionSource без камеры и без процесса OpenSeeFace."""
     class _Primary:
         head_zero = HeadZero(("headYaw",), frames=1)
+        calibration_status = {
+            "head": {"progress": 1.0, "ready": True},
+            "cheeks": {"progress": 1.0, "ready": True},
+            "mouth": {"progress": 1.0, "ready": True},
+        }
 
     source = object.__new__(HybridFusionSource)
     source.swap_eyes = swap_eyes
+    source.brow_signal_filter = _BrowSignalFilter()
     source.primary = _Primary()
     source.head_zero = HeadZero(("osf_head_yaw",), frames=1)
     if head_zero_ready:
@@ -159,11 +169,34 @@ def _result():
             "eyeBlinkLeft": 0.1, "eyeBlinkRight": 0.2, "jawOpen": 0.3,
             "cheekPuff": 0.2, "blendshapeJawOpen": 0.3,
             "blendshapeCheekPuff": 0.2, "geometryJawOpen": 0.4,
-            "geometryCheekPuff": 0.5, "pcTrackerCheekPuff": 0.7,
+            "geometryCheekPuff": 0.5,
             "osf_head_yaw": -1.0, "osf_head_pitch": -2.0, "osf_head_roll": -3.0,
             "osf_eye_open_left": 0.9, "osf_eye_open_right": 0.7, "osf_mouth_open": 0.4,
             "eyeLookOutLeft": 0.6, "eyeLookInLeft": 0.0, "eyeLookInRight": 0.2, "eyeLookOutRight": 0.0,
             "eyeLookUpLeft": 0.1, "eyeLookUpRight": 0.1, "eyeLookDownLeft": 0.0, "eyeLookDownRight": 0.0}
+
+
+def test_fusion_flow_metrics_report_stage_times_and_tongue_tracker_state():
+    source = _fake_hybrid()
+    source.fusion = FusionEngine()
+    source.bridge = type("Bridge", (), {"error": None})()
+    source.primary.inference_ms = 12.5
+    source.primary.tongue_tracking_ms = 3.2
+    source.primary._tongue_tracker = object()
+    source.packet_at = time.monotonic()
+
+    source._update_flow_metrics(
+        time.monotonic(),
+        {"openseeface_gaze_quality": 0.8, "tongueConfidence": 0.9},
+        fusion_ms=0.4,
+    )
+
+    assert source.flow_metrics["mediapipe"]["ms"] == 12.5
+    assert source.flow_metrics["openseeface"]["status"] == "active"
+    assert source.flow_metrics["osf_gaze"]["status"] == "calibrating"
+    assert source.flow_metrics["tongue"]["status"] == "active"
+    assert source.flow_metrics["tongue"]["ms"] == 3.2
+    assert source.flow_metrics["fusion"]["ms"] == 0.4
 
 
 def test_adapter_maps_osf_channels():
@@ -177,11 +210,11 @@ def test_adapter_maps_osf_channels():
     assert set(obs["mediapipe"]) == set(CHANNELS)
     assert obs["geometry"]["jawOpen"].value == 0.4
     assert obs["geometry"]["cheekPuff"].value == 0.5
-    assert obs["pc_tracker"]["cheekPuff"].value == 0.7
+    assert "pc_tracker" not in obs
     assert obs["mediapipe"]["jawOpen"].value == 0.3
 
 
-def test_geometry_and_pc_tracker_are_fused_without_replacing_reference():
+def test_geometry_and_mediapipe_are_fused_without_replacing_reference():
     engine = FusionEngine(FusionConfig(smooth=False))
     out = engine.update(1.0, {
         "mediapipe": {
@@ -192,13 +225,12 @@ def test_geometry_and_pc_tracker_are_fused_without_replacing_reference():
             "jawOpen": Obs(0.8, 1.0, 1.0),
             "cheekPuff": Obs(0.5, 1.0, 1.0),
         },
-        "pc_tracker": {"cheekPuff": Obs(0.9, 1.0, 1.0)},
     })
 
     assert 0.2 < out["jawOpen"] < 0.8
-    assert 0.1 < out["cheekPuff"] < 0.9
+    assert 0.1 < out["cheekPuff"] < 0.5
     assert set(engine.status["weights"]["cheekPuff"]) == {
-        "mediapipe", "geometry", "pc_tracker",
+        "mediapipe", "geometry",
     }
 
 
@@ -225,36 +257,71 @@ def _fake_hybrid_obs(source):
     return source._observations(_result(), 0.0)
 
 
-# ---- Eye Tracker (взгляд по радужке) ----
+# ---- OpenSeeFace pupil gaze ----
 
-def _landmarks(iris_x=0.5, iris_y=0.5, openness=0.3):
-    """478 точек: оба глаза шириной 0.1, радужка в долях ширины/высоты глаза."""
-    points = [(0.0, 0.0, 0.0)] * IRIS_POINTS
-    for corner_a, corner_b, upper, lower, iris, x0 in ((33, 133, 159, 145, 468, 0.3),
-                                                      (362, 263, 386, 374, 473, 0.6)):
-        width, height, top = 0.1, 0.1 * openness, 0.5
-        points = list(points)
-        points[corner_a], points[corner_b] = (x0, 0.5, 0.0), (x0 + width, 0.5, 0.0)
-        points[upper], points[lower] = (x0 + width / 2, top, 0.0), (x0 + width / 2, top + height, 0.0)
-        points[iris] = (x0 + iris_x * width, top + iris_y * height, 0.0)
-    return points
+def _osf_gaze_packet(pupil_x=0.5, pupil_y=0.5, eye_open=1.0, confidence=1.0):
+    landmarks = [(0.0, 0.0)] * 68
+    for corners, upper, lower, pupil, x0 in (
+        ((36, 39), (37, 38), (40, 41), 66, 100.0),
+        ((42, 45), (43, 44), (46, 47), 67, 300.0),
+    ):
+        width, top, height = 100.0, 100.0, 30.0
+        landmarks[corners[0]] = (x0, top + height / 2)
+        landmarks[corners[1]] = (x0 + width, top + height / 2)
+        landmarks[upper[0]] = (x0 + 30.0, top)
+        landmarks[upper[1]] = (x0 + 70.0, top)
+        landmarks[lower[0]] = (x0 + 30.0, top + height)
+        landmarks[lower[1]] = (x0 + 70.0, top + height)
+        landmarks[pupil] = (
+            x0 + pupil_x * width,
+            top + (1.0 - pupil_y) * height,
+        )
+    confidences = [1.0] * 68
+    confidences[66] = confidences[67] = confidence
+    return {
+        "landmarks": landmarks,
+        "landmark_confidence": confidences,
+        "eye_open_right": eye_open,
+        "eye_open_left": eye_open,
+    }
 
 
-def test_iris_gaze_center_and_directions():
-    gx, gy, quality = iris_gaze(_landmarks())
+def test_openseeface_gaze_uses_its_own_pupil_landmarks():
+    gx, gy, quality = openseeface_gaze(_osf_gaze_packet())
     assert abs(gx) < 1e-6 and abs(gy) < 1e-6 and quality == 1.0
-    gx, _, _ = iris_gaze(_landmarks(iris_x=0.8))
-    assert abs(gx - 0.6) < 1e-6                      # вправо в кадре
-    _, gy, _ = iris_gaze(_landmarks(iris_y=0.2))
-    assert abs(gy - 0.6) < 1e-6                      # вверх
+    gx, _, _ = openseeface_gaze(_osf_gaze_packet(pupil_x=0.8))
+    assert abs(gx - 0.6) < 1e-6
+    _, gy, _ = openseeface_gaze(_osf_gaze_packet(pupil_y=0.8))
+    assert abs(gy - 0.6) < 1e-6
 
 
-def test_iris_gaze_blink_and_missing_iris():
-    assert iris_gaze(_landmarks(openness=0.1)) is None     # глаза закрыты
-    assert iris_gaze([(0.0, 0.0, 0.0)] * 468) is None      # модель без радужки
-    assert iris_gaze(None) is None
-    _, _, quality = iris_gaze(_landmarks(openness=0.18))   # прищур: качество упало
-    assert 0.0 < quality < 1.0
+def test_openseeface_gaze_rejects_closed_or_low_confidence_pupils():
+    assert openseeface_gaze(_osf_gaze_packet(eye_open=0.2)) is None
+    assert openseeface_gaze({"landmarks": [(0.0, 0.0)] * 68}) is None
+    assert openseeface_gaze(None) is None
+    _, _, quality = openseeface_gaze(_osf_gaze_packet(confidence=0.5))
+    assert quality == 0.5
+
+
+def test_openseeface_gaze_is_invariant_to_eye_tilt_and_ignores_invalid_eye():
+    packet = _osf_gaze_packet(pupil_x=0.8)
+    angle = math.radians(30)
+    cosine, sine = math.cos(angle), math.sin(angle)
+    tilted = []
+    for x, y in packet["landmarks"]:
+        dx, dy = x - 0.5, y - 0.5
+        tilted.append((
+            0.5 + cosine * dx - sine * dy,
+            0.5 + sine * dx + cosine * dy,
+        ))
+    packet["landmarks"] = tilted
+    gx, _, _ = openseeface_gaze(packet)
+    assert abs(gx - 0.6) < 1e-6
+
+    packet["landmarks"][66] = (float("nan"), 0.5)
+    gx, _, quality = openseeface_gaze(packet)
+    assert abs(gx - 0.6) < 1e-6
+    assert quality == 0.5
 
 
 def test_blendshape_gaze_directions():
@@ -265,18 +332,26 @@ def test_blendshape_gaze_directions():
 
 def test_adapter_builds_gaze_sources():
     source = _fake_hybrid()
-    source.landmarks = _landmarks(iris_x=0.8)
-    obs = source._observations(_result(), 0.0)
+    source.debug = _osf_gaze_packet(pupil_x=0.8)
+    assert source.landmarks is None
+    result = _result()
+    obs = source._observations(result, 0.0)
     assert abs(obs["eyetracker"]["gazeX"].value - 0.6) < 1e-6
+    assert obs["eyetracker"]["gazeX"].t == source.packet_at
+    assert abs(result["openseeface_gaze_x"] - 0.6) < 1e-6
+    assert result["openseeface_gaze_quality"] == 1.0
     assert set(obs["mediapipe"]) == set(CHANNELS)
     assert abs(obs["mediapipe"]["gazeX"].value - 0.4) < 1e-6
 
 
-def test_adapter_has_no_eyetracker_without_iris():
-    assert _fake_hybrid()._observations(_result(), 0.0)["eyetracker"] == {}
+def test_adapter_has_no_eyetracker_without_openseeface_pupils():
+    source = _fake_hybrid()
+    result = _result()
+    assert source._observations(result, 0.0)["eyetracker"] == {}
+    assert result["openseeface_gaze_quality"] == 0.0
 
 
-def test_hybrid_preserves_tongue_model_and_defaults_when_missing(monkeypatch):
+def test_hybrid_defaults_tongue_signal_and_preserves_upstream_value(monkeypatch):
     source = _fake_hybrid()
     source.frame = object()
     source.fusion = FusionEngine(FusionConfig(smooth=False))
@@ -303,8 +378,9 @@ def test_hybrid_maps_fused_gaze_to_existing_eye_outputs(monkeypatch):
             },
             "verified": {
                 "openseeface": {"headYaw": True, "headPitch": True, "headRoll": True},
-                "eyetracker": {"gazeX": True},
+                "eyetracker": {"gazeX": True, "gazeY": True},
             },
+            "weights": {"gazeX": {"eyetracker": 0.5}, "gazeY": {"eyetracker": 0.5}},
         }
 
         def update(self, now, observations):
@@ -323,6 +399,8 @@ def test_hybrid_maps_fused_gaze_to_existing_eye_outputs(monkeypatch):
     assert result["eyeLookDownRight"] == 0.4
     assert result["eyeLookUpLeft"] == 0.0
     assert result["eyeLookUpRight"] == 0.0
+    assert result["fusion_osf_gaze_active_x"] == 1.0
+    assert result["fusion_osf_gaze_active_y"] == 1.0
 
 
 def test_hybrid_recalibrates_camera_and_fusion():
@@ -334,7 +412,7 @@ def test_hybrid_recalibrates_camera_and_fusion():
             calls.append("primary")
 
     class _Fusion:
-        def reset_tracking(self):
+        def reset_calibration(self):
             calls.append("fusion")
 
     source.primary = _Primary()
@@ -342,6 +420,19 @@ def test_hybrid_recalibrates_camera_and_fusion():
     source.reset_calibration()
     assert calls == ["primary", "fusion"]
     assert source.head_zero.zero is None
+
+
+def test_fusion_calibration_reset_forgets_gaze_sign_and_scale():
+    engine = FusionEngine(FusionConfig(smooth=False))
+    engine.sign["eyetracker"]["gazeX"] = -1
+    engine.verified["eyetracker"]["gazeX"] = True
+    engine.matchers["eyetracker"]["gazeX"].push_src(0.5)
+
+    engine.reset_calibration()
+
+    assert engine.sign["eyetracker"]["gazeX"] == 1
+    assert not engine.verified["eyetracker"]["gazeX"]
+    assert not engine.matchers["eyetracker"]["gazeX"].src
 
 
 def _gaze(t):

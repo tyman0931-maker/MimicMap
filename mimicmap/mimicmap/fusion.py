@@ -63,15 +63,11 @@ def _default_profiles():
                      "eyeBlinkLeft": 0.6, "eyeBlinkRight": 0.6, "jawOpen": 0.5},
             auto_sync=True,
         ),
-        # Eye Tracker: взгляд по радужке; в остальных каналах веса нет
+        # OpenSeeFace pupil tracking: gaze only; no weight in other channels
         "eyetracker": SourceProfile(
             weights={"gazeX": 1.0, "gazeY": 1.0}, auto_sync=True),
         "geometry": SourceProfile(
             weights={"jawOpen": 0.6, "cheekPuff": 0.6},
-            auto_scale=False,
-        ),
-        "pc_tracker": SourceProfile(
-            weights={"cheekPuff": 0.8},
             auto_scale=False,
         ),
     }
@@ -248,8 +244,37 @@ class FusionEngine:
         self.sign = {s: {c: p.sign.get(c, 1) for c in SIGNED_CHANNELS} for s, p in profiles.items()}
         self.votes = {s: {c: 0 for c in SIGNED_CHANNELS} for s in profiles}
         self.verified = {s: {c: not p.auto_sync for c in SIGNED_CHANNELS} for s, p in profiles.items()}
-        self.matchers = {s: {c: _MomentMatcher() for c in SCALED_CHANNELS}
-                         for s in profiles if s != ref}
+        self._reset_matchers()
+        self.status = {}
+        self.reset_tracking()
+
+    def _reset_matchers(self):
+        ref = self.cfg.reference
+        self.matchers = {
+            source: {channel: _MomentMatcher() for channel in SCALED_CHANNELS}
+            for source in self.cfg.profiles
+            if source != ref
+        }
+
+    def reset_calibration(self):
+        """Forget learned signs, scales and delays before calibrating sources again."""
+        profiles = self.cfg.profiles
+        self.latency = {source: profile.latency for source, profile in profiles.items()}
+        self.sign = {
+            source: {channel: profile.sign.get(channel, 1) for channel in SIGNED_CHANNELS}
+            for source, profile in profiles.items()
+        }
+        self.votes = {
+            source: {channel: 0 for channel in SIGNED_CHANNELS}
+            for source in profiles
+        }
+        self.verified = {
+            source: {
+                channel: not profile.auto_sync for channel in SIGNED_CHANNELS
+            }
+            for source, profile in profiles.items()
+        }
+        self._reset_matchers()
         self.status = {}
         self.reset_tracking()
 

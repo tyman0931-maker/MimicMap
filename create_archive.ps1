@@ -19,10 +19,6 @@ if ($LASTEXITCODE -gt 7) {
 Copy-Item -LiteralPath "$src\.gitignore" -Destination $tmp
 Copy-Item -LiteralPath "$src\setup_openseeface.ps1" -Destination $tmp
 
-New-Item -ItemType Directory -Path "$tmp\pc-tracker" | Out-Null
-Copy-Item -LiteralPath "$src\pc-tracker\models.joblib" `
-    -Destination "$tmp\pc-tracker\models.joblib"
-
 $sizeBytes = (
     Get-ChildItem -LiteralPath $tmp -Recurse -File |
     Measure-Object -Property Length -Sum

@@ -1,3 +1,4 @@
+import json
 import logging
 import logging.handlers
 import sys
@@ -75,6 +76,42 @@ def configure_logging():
 
     logging.getLogger("mimicmap").info("Логирование запущено: %s", log_path)
     return log_path
+
+
+def configure_tracking_logging():
+    log_path = user_data_dir() / "logs" / "tracking.jsonl"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+
+    logger = logging.getLogger("mimicmap.tracking")
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    if not any(
+        getattr(handler, "_mimicmap_tracking_handler", False)
+        for handler in logger.handlers
+    ):
+        handler = logging.handlers.RotatingFileHandler(
+            log_path,
+            maxBytes=10 * 1024 * 1024,
+            backupCount=4,
+            encoding="utf-8",
+        )
+        handler._mimicmap_tracking_handler = True
+        handler.setFormatter(logging.Formatter("%(message)s"))
+        logger.addHandler(handler)
+
+    logging.getLogger("mimicmap").info(
+        "Журнал данных трекера: %s", log_path
+    )
+    return logger
+
+
+def log_tracking_frame(logger, record):
+    logger.info(json.dumps(
+        record,
+        ensure_ascii=False,
+        allow_nan=False,
+        separators=(",", ":"),
+    ))
 
 
 def log_callback_exception(exc_type, exc_value, exc_traceback):

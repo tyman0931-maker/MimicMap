@@ -2,9 +2,9 @@ import argparse
 import asyncio
 from mimicmap.engine import Engine
 from mimicmap.vts import DEFAULT_PARAMETER_IDS, VTSClient
-from mimicmap.sources import MediaPipeSource, PcTrackerSource, UdpJsonSource
+from mimicmap.sources import MediaPipeSource, UdpJsonSource
 from mimicmap.preview import TrackerThread
-from mimicmap.hybrid import HybridDiagnosticSource
+from mimicmap.hybrid import HybridFusionSource
 
 COMBINED_PARAMETER_IDS = {"CheekPuff": "MM_CheekPuff", "TongueOut": "MM_TongueOut"}
 
@@ -22,7 +22,7 @@ def combined_outputs(values):
 async def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--profile", default="profile.json")
-    ap.add_argument("--source", choices=["webcam", "udp", "vts", "combined", "pc-tracker", "hybrid"],
+    ap.add_argument("--source", choices=["webcam", "udp", "vts", "combined", "hybrid"],
                     default="webcam")
     ap.add_argument("--camera", type=int, default=0)
     ap.add_argument("--port", type=int, default=49983, help="UDP-порт для приёма с телефона")
@@ -31,9 +31,6 @@ async def main():
     ap.add_argument("--fps", type=int, default=30)
     ap.add_argument("--vts-port", type=int, default=8001, help="порт WebSocket API VTube Studio")
     ap.add_argument("--no-preview", action="store_true", help="без окна с камерой")
-    ap.add_argument("--pc-tracker-model", help="путь к models.joblib из папки pc-tracker")
-    ap.add_argument("--jaw-threshold", type=float, default=0.08,
-                    help="порог jawOpen для распознавания языка")
     ap.add_argument("--openseeface-dir", help="путь к распакованному репозиторию OpenSeeFace")
     ap.add_argument("--openseeface-python", help="Python-интерпретатор окружения OpenSeeFace")
     ap.add_argument("--openseeface-model", type=int, default=3, choices=[-3, -2, -1, 0, 1, 2, 3, 4])
@@ -66,10 +63,8 @@ async def main():
             await vts.inject(engine.run(inputs))
             await asyncio.sleep(1 / a.fps)
 
-    if a.source == "pc-tracker":
-        src = PcTrackerSource(a.camera, a.pc_tracker_model, a.jaw_threshold)
-    elif a.source == "hybrid":
-        src = HybridDiagnosticSource(a.camera, a.openseeface_dir, a.openseeface_python, a.openseeface_model)
+    if a.source == "hybrid":
+        src = HybridFusionSource(a.camera, a.openseeface_dir, a.openseeface_python, a.openseeface_model)
     elif a.source in {"webcam", "combined"}:
         src = MediaPipeSource(a.camera)
     else:

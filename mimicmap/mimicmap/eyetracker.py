@@ -1,44 +1,82 @@
-"""Eye Tracker: взгляд по радужке (ландмарки MediaPipe 468-477), без отдельного железа.
+"""Eye gaze tracking based on OpenSeeFace's pupil landmarks.
 
-Положение центра радужки относительно уголков и век глаза не зависит от поворота
-головы в первом приближении, поэтому это независимая от blendshape'ов оценка взгляда.
-Оба источника из одной модели MediaPipe, так что ошибки у них частично общие;
-настоящая независимость появится с отдельным трекером глаз.
+OpenSeeFace detects pupil centers with its own gaze model. Their positions are
+normalized within each eye so Fusion can compare them with MediaPipe blendshapes.
 
-Соглашения: gazeX > 0 - радужка смещена к правому краю кадра, gazeY > 0 - вверх.
-Диапазон -1..1. Знак относительно blendshape'ов движок подбирает сам.
+Conventions: gazeX > 0 means looking right in the image; gazeY > 0 means up.
+Values are in -1..1, with signs calibrated by Fusion against MediaPipe.
 """
 from __future__ import annotations
 
+import math
+
 from .fusion import clamp
 
-IRIS_POINTS = 478   # 468 точек лица + по 5 точек на радужку
-
-# (уголок, уголок, веко сверху, веко снизу, центр радужки) - индексы face mesh
+# (corners, upper lid, lower lid, pupil, openness field, confidence index)
 _EYES = (
-    (33, 133, 159, 145, 468),    # глаз справа от человека
-    (362, 263, 386, 374, 473),   # глаз слева от человека
+    ((36, 39), (37, 38), (40, 41), 66, "eye_open_right", 66),
+    ((42, 45), (43, 44), (46, 47), 67, "eye_open_left", 67),
 )
-_OPEN_MIN, _OPEN_FULL = 0.12, 0.24   # высота/ширина глаза: ниже - моргание, выше - уверенно открыт
+_MIN_EYE_OPEN = 0.3
 
 
-def iris_gaze(landmarks):
-    """(gazeX, gazeY, качество 0..1) по двум глазам или None, если радужки нет в модели."""
-    if landmarks is None or len(landmarks) < IRIS_POINTS:
+def openseeface_gaze(packet):
+    """Return pupil-based (gazeX, gazeY, quality), or None without reliable pupils."""
+    if not packet:
         return None
+
+    landmarks = packet.get("landmarks")
+    confidences = packet.get("landmark_confidence")
+    if landmarks is None or len(landmarks) < 68:
+        return None
+    if confidences is None or len(confidences) < 68:
+        return None
+
     total_x = total_y = total_w = 0.0
-    for corner_a, corner_b, upper, lower, iris in _EYES:
-        left, right = sorted((landmarks[corner_a][0], landmarks[corner_b][0]))
-        width = right - left
-        top, bottom = landmarks[upper][1], landmarks[lower][1]
-        height = bottom - top
-        if width < 1e-6 or height < 1e-6:
+    for corners, upper_lid, lower_lid, pupil, openness_key, confidence_index in _EYES:
+        indices = (*corners, *upper_lid, *lower_lid, pupil)
+        points = [landmarks[index] for index in indices]
+        if not all(
+            len(point) >= 2 and math.isfinite(float(point[0]))
+            and math.isfinite(float(point[1]))
+            for point in points
+        ):
             continue
-        weight = clamp((height / width - _OPEN_MIN) / (_OPEN_FULL - _OPEN_MIN))
+
+        corner_a, corner_b = (landmarks[index] for index in corners)
+        if corner_a[0] <= corner_b[0]:
+            left, right = corner_a, corner_b
+        else:
+            left, right = corner_b, corner_a
+        dx, dy = right[0] - left[0], right[1] - left[1]
+        width = math.hypot(dx, dy)
+        if width < 1e-6:
+            continue
+        axis_x, axis_y = dx / width, dy / width
+        normal_x, normal_y = -axis_y, axis_x
+
+        def project(point):
+            x, y = point[0] - left[0], point[1] - left[1]
+            return x * axis_x + y * axis_y, x * normal_x + y * normal_y
+
+        upper_v = sum(project(landmarks[index])[1] for index in upper_lid) / 2.0
+        lower_v = sum(project(landmarks[index])[1] for index in lower_lid) / 2.0
+        height = abs(lower_v - upper_v)
+        pupil_u, pupil_v = project(landmarks[pupil])
+        if height < 1e-6 or not all(
+            math.isfinite(value)
+            for value in (width, height, pupil_u, pupil_v, upper_v, lower_v)
+        ):
+            continue
+
+        openness = clamp(float(packet.get(openness_key, 0.0)))
+        confidence = clamp(float(confidences[confidence_index]))
+        weight = clamp((openness - _MIN_EYE_OPEN) / (1.0 - _MIN_EYE_OPEN))
+        weight *= confidence
         if weight <= 0.0:
-            continue                                   # глаз закрыт: радужка не видна
-        gx = ((landmarks[iris][0] - left) / width - 0.5) * 2.0
-        gy = (0.5 - (landmarks[iris][1] - top) / height) * 2.0
+            continue
+        gx = (pupil_u / width - 0.5) * 2.0
+        gy = ((upper_v + lower_v) / 2.0 - pupil_v) * 2.0 / height
         total_x += weight * gx
         total_y += weight * gy
         total_w += weight
