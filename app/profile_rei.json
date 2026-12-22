@@ -1,0 +1,651 @@
+{
+  "rules": [
+    {
+      "id": "EyeOpenLeft",
+      "expr": "1 - eyeBlinkLeft",
+      "in_range": [
+        0,
+        1
+      ],
+      "out_range": [
+        0,
+        1
+      ],
+      "curve": [
+        [
+          0,
+          0
+        ],
+        [
+          0.3,
+          0.1
+        ],
+        [
+          0.7,
+          0.9
+        ],
+        [
+          1,
+          1
+        ]
+      ],
+      "smooth": 0.1
+    },
+    {
+      "id": "EyeOpenRight",
+      "expr": "1 - eyeBlinkRight",
+      "in_range": [
+        0,
+        1
+      ],
+      "out_range": [
+        0,
+        1
+      ],
+      "curve": [
+        [
+          0,
+          0
+        ],
+        [
+          0.3,
+          0.1
+        ],
+        [
+          0.7,
+          0.9
+        ],
+        [
+          1,
+          1
+        ]
+      ],
+      "smooth": 0.1
+    },
+    {
+      "id": "EyeSquintL",
+      "expr": "eyeSquintLeft",
+      "in_range": [
+        0,
+        1
+      ],
+      "out_range": [
+        0,
+        1
+      ],
+      "smooth": 0.3
+    },
+    {
+      "id": "EyeSquintR",
+      "expr": "eyeSquintRight",
+      "in_range": [
+        0,
+        1
+      ],
+      "out_range": [
+        0,
+        1
+      ],
+      "smooth": 0.3
+    },
+    {
+      "id": "EyeLeftX",
+      "expr": "eyeLookOutLeft - eyeLookInLeft",
+      "in_range": [
+        -1,
+        1
+      ],
+      "out_range": [
+        -1,
+        1
+      ],
+      "smooth": 0.3
+    },
+    {
+      "id": "EyeLeftY",
+      "expr": "eyeLookUpLeft - eyeLookDownLeft",
+      "in_range": [
+        -1,
+        1
+      ],
+      "out_range": [
+        -1,
+        1
+      ],
+      "smooth": 0.3
+    },
+    {
+      "id": "EyeRightX",
+      "expr": "eyeLookOutRight - eyeLookInRight",
+      "in_range": [
+        -1,
+        1
+      ],
+      "out_range": [
+        -1,
+        1
+      ],
+      "smooth": 0.3
+    },
+    {
+      "id": "EyeRightY",
+      "expr": "eyeLookUpRight - eyeLookDownRight",
+      "in_range": [
+        -1,
+        1
+      ],
+      "out_range": [
+        -1,
+        1
+      ],
+      "smooth": 0.3
+    },
+    {
+      "id": "MouthOpen",
+      "expr": "jawOpen",
+      "in_range": [
+        0,
+        1
+      ],
+      "out_range": [
+        0,
+        1
+      ],
+      "deadzone": 0.04,
+      "curve": [
+        [
+          0,
+          0
+        ],
+        [
+          0.5,
+          0.45
+        ],
+        [
+          1,
+          1
+        ]
+      ],
+      "smooth": 0.3
+    },
+    {
+      "id": "JawOpen",
+      "expr": "jawOpen",
+      "in_range": [
+        0,
+        1
+      ],
+      "out_range": [
+        0,
+        1
+      ],
+      "deadzone": 0.03,
+      "smooth": 0.3
+    },
+    {
+      "id": "MouthSmile",
+      "expr": "0.5 + 0.5 * ((mouthSmileLeft + mouthSmileRight) / 2 - (mouthFrownLeft + mouthFrownRight) / 2)",
+      "in_range": [
+        0,
+        1
+      ],
+      "out_range": [
+        0,
+        1
+      ],
+      "smooth": 0.35
+    },
+    {
+      "id": "MouthFunnel",
+      "expr": "mouthFunnel",
+      "in_range": [
+        0,
+        1
+      ],
+      "out_range": [
+        0,
+        1
+      ],
+      "deadzone": 0.05,
+      "smooth": 0.35
+    },
+    {
+      "id": "MouthPucker",
+      "expr": "mouthPucker",
+      "in_range": [
+        0,
+        1
+      ],
+      "out_range": [
+        0,
+        1
+      ],
+      "deadzone": 0.05,
+      "smooth": 0.35
+    },
+    {
+      "id": "MouthPressLipOpen",
+      "expr": "(mouthLowerDownLeft + mouthLowerDownRight) / 2 - (mouthPressLeft + mouthPressRight) / 2",
+      "in_range": [
+        -1,
+        1
+      ],
+      "out_range": [
+        -1,
+        1
+      ],
+      "smooth": 0.35
+    },
+    {
+      "id": "MouthShrug",
+      "expr": "(mouthShrugUpper + mouthShrugLower) / 2",
+      "in_range": [
+        0,
+        1
+      ],
+      "out_range": [
+        0,
+        1
+      ],
+      "deadzone": 0.05,
+      "smooth": 0.35
+    },
+    {
+      "id": "MouthX",
+      "expr": "mouthRight - mouthLeft",
+      "in_range": [
+        -1,
+        1
+      ],
+      "out_range": [
+        -1,
+        1
+      ],
+      "smooth": 0.4
+    },
+    {
+      "id": "TongueOut",
+      "expr": "tongueOut",
+      "in_range": [
+        0,
+        1
+      ],
+      "out_range": [
+        0,
+        1
+      ],
+      "deadzone": 0.08,
+      "smooth": 0.3
+    },
+    {
+      "id": "CheekPuff",
+      "expr": "cheekPuff",
+      "in_range": [
+        0,
+        1
+      ],
+      "out_range": [
+        0,
+        1
+      ],
+      "deadzone": 0.02,
+      "smooth": 0.5
+    },
+    {
+      "id": "cheekPuff",
+      "expr": "cheekPuff",
+      "in_range": [
+        0,
+        1
+      ],
+      "out_range": [
+        0,
+        1
+      ],
+      "smooth": 0.3
+    },
+    {
+      "id": "BrowInnerUp",
+      "expr": "browInnerUp",
+      "in_range": [
+        0,
+        1
+      ],
+      "out_range": [
+        0,
+        1
+      ],
+      "deadzone": 0.05,
+      "smooth": 0.4
+    },
+    {
+      "id": "BrowLeftY",
+      "expr": "0.5 + 0.5 * ((browOuterUpLeft + browInnerUp) / 2 - browDownLeft)",
+      "in_range": [
+        0,
+        1
+      ],
+      "out_range": [
+        0,
+        1
+      ],
+      "smooth": 0.4
+    },
+    {
+      "id": "BrowRightY",
+      "expr": "0.5 + 0.5 * ((browOuterUpRight + browInnerUp) / 2 - browDownRight)",
+      "in_range": [
+        0,
+        1
+      ],
+      "out_range": [
+        0,
+        1
+      ],
+      "smooth": 0.4
+    },
+    {
+      "id": "FaceAngleX",
+      "expr": "headYaw",
+      "in_range": [
+        -30,
+        30
+      ],
+      "out_range": [
+        -30,
+        30
+      ],
+      "smooth": 0.6
+    },
+    {
+      "id": "FaceAngleY",
+      "expr": "headPitch",
+      "in_range": [
+        -30,
+        30
+      ],
+      "out_range": [
+        -30,
+        30
+      ],
+      "smooth": 0.6,
+      "invert": true
+    },
+    {
+      "id": "FaceAngleZ",
+      "expr": "headRoll",
+      "in_range": [
+        -30,
+        30
+      ],
+      "out_range": [
+        -30,
+        30
+      ],
+      "smooth": 0.6
+    },
+    {
+      "id": "FacePositionX",
+      "expr": "headX",
+      "in_range": [
+        -1,
+        1
+      ],
+      "out_range": [
+        -1,
+        1
+      ],
+      "smooth": 0.45
+    },
+    {
+      "id": "FacePositionY",
+      "expr": "headY",
+      "in_range": [
+        -1,
+        1
+      ],
+      "out_range": [
+        -1,
+        1
+      ],
+      "smooth": 0.45
+    },
+    {
+      "id": "FacePositionZ",
+      "expr": "headZ",
+      "in_range": [
+        -1,
+        1
+      ],
+      "out_range": [
+        -1,
+        1
+      ],
+      "smooth": 0.5
+    },
+    {
+      "id": "JawSide",
+      "expr": "jawSide",
+      "in_range": [
+        -1,
+        1
+      ],
+      "out_range": [
+        -1,
+        1
+      ],
+      "smooth": 0.3
+    },
+    {
+      "id": "JawForward",
+      "expr": "jawForward",
+      "smooth": 0.3
+    },
+    {
+      "id": "MouthCornerLeft",
+      "expr": "mouthCornerLeft",
+      "in_range": [
+        -1,
+        1
+      ],
+      "out_range": [
+        -1,
+        1
+      ],
+      "smooth": 0.3
+    },
+    {
+      "id": "MouthCornerRight",
+      "expr": "mouthCornerRight",
+      "in_range": [
+        -1,
+        1
+      ],
+      "out_range": [
+        -1,
+        1
+      ],
+      "smooth": 0.3
+    },
+    {
+      "id": "MouthUpperLipRaise",
+      "expr": "mouthUpperLipRaise",
+      "deadzone": 0.04,
+      "smooth": 0.3
+    },
+    {
+      "id": "MouthLowerLipDrop",
+      "expr": "mouthLowerLipDrop",
+      "deadzone": 0.04,
+      "smooth": 0.3
+    },
+    {
+      "id": "MouthPress",
+      "expr": "mouthPress",
+      "smooth": 0.3
+    },
+    {
+      "id": "MouthRoll",
+      "expr": "mouthRoll",
+      "smooth": 0.3
+    },
+    {
+      "id": "MouthDimple",
+      "expr": "mouthDimple",
+      "smooth": 0.3
+    },
+    {
+      "id": "MouthStretch",
+      "expr": "mouthStretch",
+      "smooth": 0.3
+    },
+    {
+      "id": "EyeWideLeft",
+      "expr": "eyeWideL",
+      "smooth": 0.25
+    },
+    {
+      "id": "EyeWideRight",
+      "expr": "eyeWideR",
+      "smooth": 0.25
+    },
+    {
+      "id": "CheekSquintLeft",
+      "expr": "cheekSquintL",
+      "smooth": 0.3
+    },
+    {
+      "id": "CheekSquintRight",
+      "expr": "cheekSquintR",
+      "smooth": 0.3
+    },
+    {
+      "id": "BrowDownLeft",
+      "expr": "browDownL",
+      "smooth": 0.3
+    },
+    {
+      "id": "BrowDownRight",
+      "expr": "browDownR",
+      "smooth": 0.3
+    },
+    {
+      "id": "BrowOuterUpLeft",
+      "expr": "browOuterUpL",
+      "smooth": 0.3
+    },
+    {
+      "id": "BrowOuterUpRight",
+      "expr": "browOuterUpR",
+      "smooth": 0.3
+    },
+    {
+      "id": "BodyAngleX",
+      "expr": "headYaw * 0.25",
+      "in_range": [-30, 30],
+      "out_range": [-30, 30],
+      "smooth": 0.85
+    },
+    {
+      "id": "BodyAngleY",
+      "expr": "headPitch * 0.25",
+      "in_range": [-30, 30],
+      "out_range": [-30, 30],
+      "smooth": 0.85,
+      "invert": true
+    },
+    {
+      "id": "BodyAngleZ",
+      "expr": "headRoll * 0.25",
+      "in_range": [-30, 30],
+      "out_range": [-30, 30],
+      "smooth": 0.85
+    },
+    {
+      "id": "BodyPositionX",
+      "expr": "headX * 0.25",
+      "in_range": [-1, 1],
+      "out_range": [-1, 1],
+      "smooth": 0.9
+    },
+    {
+      "id": "BodyPositionY",
+      "expr": "headY * 0.25",
+      "in_range": [-1, 1],
+      "out_range": [-1, 1],
+      "smooth": 0.9
+    },
+    {
+      "id": "BodyPositionZ",
+      "expr": "headZ * 0.25",
+      "in_range": [-1, 1],
+      "out_range": [-1, 1],
+      "smooth": 0.9
+    },
+    {
+      "id": "VoiceVolume",
+      "expr": "voiceVolume * 5",
+      "in_range": [0, 1],
+      "out_range": [0, 1],
+      "deadzone": 0.01,
+      "smooth": 0.55
+    },
+    {
+      "id": "VoiceFrequency",
+      "expr": "clamp((voicePitchHz - 70) / 330, 0, 1)",
+      "in_range": [0, 1],
+      "out_range": [0, 1],
+      "smooth": 0.55
+    },
+    {"id": "browDownLeft", "expr": "browDownLeft", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "browDownRight", "expr": "browDownRight", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "browInnerUp", "expr": "browInnerUp", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "browOuterUpLeft", "expr": "browOuterUpLeft", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "browOuterUpRight", "expr": "browOuterUpRight", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "eyeBlinkLeft", "expr": "eyeBlinkLeft", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.2},
+    {"id": "eyeBlinkRight", "expr": "eyeBlinkRight", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.2},
+    {"id": "eyeLookDownLeft", "expr": "eyeLookDownLeft", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "eyeLookDownRight", "expr": "eyeLookDownRight", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "eyeLookInLeft", "expr": "eyeLookInLeft", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "eyeLookInRight", "expr": "eyeLookInRight", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "eyeLookOutLeft", "expr": "eyeLookOutLeft", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "eyeLookOutRight", "expr": "eyeLookOutRight", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "eyeLookUpLeft", "expr": "eyeLookUpLeft", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "eyeLookUpRight", "expr": "eyeLookUpRight", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "eyeSquintLeft", "expr": "eyeSquintLeft", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "eyeSquintRight", "expr": "eyeSquintRight", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "eyeWideLeft", "expr": "eyeWideLeft", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "eyeWideRight", "expr": "eyeWideRight", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "jawForward", "expr": "jawForward", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "jawLeft", "expr": "jawLeft", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "jawOpen", "expr": "jawOpenRaw", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "jawRight", "expr": "jawRight", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "mouthClose", "expr": "mouthClose", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "mouthDimpleLeft", "expr": "mouthDimpleLeft", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "mouthDimpleRight", "expr": "mouthDimpleRight", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "mouthFrownLeft", "expr": "mouthFrownLeft", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "mouthFrownRight", "expr": "mouthFrownRight", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "mouthFunnel", "expr": "mouthFunnel", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "mouthLeft", "expr": "mouthLeft", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "mouthLowerDownLeft", "expr": "mouthLowerDownLeft", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "mouthLowerDownRight", "expr": "mouthLowerDownRight", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "mouthPressLeft", "expr": "mouthPressLeft", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "mouthPressRight", "expr": "mouthPressRight", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "mouthPucker", "expr": "mouthPucker", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "mouthRight", "expr": "mouthRight", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "mouthRollLower", "expr": "mouthRollLower", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "mouthRollUpper", "expr": "mouthRollUpper", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "mouthShrugLower", "expr": "mouthShrugLower", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "mouthShrugUpper", "expr": "mouthShrugUpper", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "mouthSmileLeft", "expr": "mouthSmileLeft", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "mouthSmileRight", "expr": "mouthSmileRight", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "mouthStretchLeft", "expr": "mouthStretchLeft", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "mouthStretchRight", "expr": "mouthStretchRight", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "mouthUpperUpLeft", "expr": "mouthUpperUpLeft", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "mouthUpperUpRight", "expr": "mouthUpperUpRight", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "cheekSquintLeft", "expr": "cheekSquintLeft", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "cheekSquintRight", "expr": "cheekSquintRight", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "noseSneerLeft", "expr": "noseSneerLeft", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3},
+    {"id": "noseSneerRight", "expr": "noseSneerRight", "in_range": [0, 1], "out_range": [0, 1], "smooth": 0.3}
+  ]
+}

@@ -1,0 +1,5 @@
+OpenSeeFace
+Copyright (c) 2019, Emiliana
+Licensed under the BSD 2-Clause License. The full license is included in the
+distribution under licenses/OpenSeeFace-LICENSE.
+
