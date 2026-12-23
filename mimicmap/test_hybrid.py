@@ -83,6 +83,25 @@ def test_openseeface_brow_direction_is_inverted_for_vts():
     assert outputs["BrowRightY"] > 0.5
 
 
+def test_brow_profiles_preserve_independent_openseeface_range():
+    for profile in (PROFILE, PROFILE.with_name("profile_rei.json")):
+        for left, right in ((1, 0), (0, 1), (1, 1), (0, 0), (-1, 0.5)):
+            inputs = {}
+            _use_openseeface_brows(inputs, {
+                "success": True, "confidence": 1.0,
+                "eyebrow_up_down_left": left, "eyebrow_up_down_right": right,
+            })
+            outputs = Engine.from_file(profile).run(inputs)
+            assert outputs["BrowLeftY"] == 0.5 + 0.5 * left
+            assert outputs["BrowRightY"] == 0.5 + 0.5 * right
+
+
+def test_brow_profiles_keep_mediapipe_inner_raise_on_fallback():
+    for profile in (PROFILE, PROFILE.with_name("profile_rei.json")):
+        outputs = Engine.from_file(profile).run({"browInnerUp": 1.0})
+        assert outputs["BrowLeftY"] == outputs["BrowRightY"] == 0.75
+
+
 def test_head_roll_over_limit_rejects_openseeface_brows():
     packet = {
         "success": True,

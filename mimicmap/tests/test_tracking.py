@@ -89,7 +89,7 @@ class HybridTests(unittest.TestCase):
         outputs = Engine.from_file(ROOT / 'profile.json').run(self.source.read())
         self.assertAlmostEqual(outputs['BrowOuterUpLeft'], 0.8)
         self.assertAlmostEqual(outputs['BrowDownRight'], 0.55)
-        self.assertAlmostEqual(outputs['BrowLeftY'], 0.7)
+        self.assertAlmostEqual(outputs['BrowLeftY'], 0.9)
         self.assertAlmostEqual(outputs['BrowRightY'], 0.225)
 
     def test_fallback_keeps_current_mediapipe_values(self):

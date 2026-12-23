@@ -320,7 +320,7 @@
     },
     {
       "id": "BrowLeftY",
-      "expr": "0.5 + 0.5 * ((browOuterUpLeft + browInnerUp) / 2 - browDownLeft)",
+      "expr": "0.5 + 0.5 * ((browOuterUpLeft if hybrid_brows_openseeface + osf_brow_hold_active else (browOuterUpLeft + browInnerUp) / 2) - browDownLeft)",
       "in_range": [
         0,
         1
@@ -333,7 +333,7 @@
     },
     {
       "id": "BrowRightY",
-      "expr": "0.5 + 0.5 * ((browOuterUpRight + browInnerUp) / 2 - browDownRight)",
+      "expr": "0.5 + 0.5 * ((browOuterUpRight if hybrid_brows_openseeface + osf_brow_hold_active else (browOuterUpRight + browInnerUp) / 2) - browDownRight)",
       "in_range": [
         0,
         1
